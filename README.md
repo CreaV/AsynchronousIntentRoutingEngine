@@ -145,12 +145,105 @@ graph TD
 
 这样比纯闲聊常驻更稳：隐私边界清楚、误触发少、成本低；又比每句话都要唤醒更自然，因为唤醒后有一段连续对话窗口。
 
+当前端侧唤醒词已抽象为 `WakeWordDetector`：
+
+- `DisabledWakeWordDetector`：默认关闭唤醒词，适合开发时由外部手动唤醒。
+- `ManualWakeWordDetector`：测试辅助实现，可手动 arm 后触发一次唤醒。
+- `OpenWakeWordDetector`：openWakeWord 适配器，适合开源优先方案，需要安装 `openwakeword` 和模型文件。
+- `PorcupineWakeWordDetector`：Picovoice Porcupine 适配器，适合产品化中文唤醒词和低功耗端侧设备，需要 `pvporcupine`、AccessKey 和关键词模型。
+
+唤醒词只在 `sleeping` 状态持续运行。唤醒后进入 `command` 或 `chitchat`，再启用 VAD 端点检测、端侧 ASR 和意图路由。
+
+端侧音频循环由 `EdgeAudioLoop` 编排：
+
+```text
+PCM Frame -> WakeWordDetector -> WakeSession -> VadDetector -> UtteranceBuffer -> Edge ASR -> Fast NLU
+```
+
+---
+
+## 端侧 ASR 策略
+
+ASR 保持可插拔。当前默认是 `MockAsr`，已增加 `FasterWhisperAsr` 作为第一版真实端侧 ASR 适配器。
+
+推荐落地顺序：
+
+```text
+MockAsr -> FasterWhisperAsr(tiny/base int8) -> Sherpa-ONNX ASR
+```
+
+`whisper-tiny` 可用于第一版短句家控 Demo，尤其是 N100、x86 小主机或带 GPU 的端侧设备。为了降低 CPU 和内存占用，建议通过 `faster-whisper` 使用 CTranslate2 和 int8：
+
+```python
+from air_engine.edge.asr import FasterWhisperAsr
+
+asr = FasterWhisperAsr(
+    model_size_or_path="tiny",
+    device="cpu",
+    compute_type="int8",
+    language="zh",
+)
+```
+
+如果目标设备是树莓派或更弱的 ARM 设备，后续优先评估 Sherpa-ONNX，让 VAD、KWS 和 ASR 尽量统一在同一套端侧推理栈里。
+
 ## 核心机制：全双工与自然打断 (Barge-in)
 
 打断是实时流架构中体验最关键的一环：
 1. **端侧判定**：设备正在播放云端返回音频时，VAD 突然检测到用户开始说话（SPEAKING）。
 2. **端侧动作**：立刻清空本地音频播放队列（Jitter Buffer）停止播放，并向云端发送控制帧 `{"type": "client.interrupt"}`。
 3. **云端动作**：认知引擎收到中断信号，立刻切断/清空向端侧下发音频的 Async Queue，并向 Omni 模型发送截断指令，对齐上下文记忆。
+
+---
+
+## 端侧 VAD 策略
+
+VAD（Voice Activity Detection，语音活动检测）采用端侧优先策略。硬件麦克风、阵列、AEC、降噪和增益控制负责提供更干净的 PCM 输入；是否有人说话、何时端点结束、是否触发播放打断，优先由端侧算法判断。
+
+当前实现拆成两层：
+
+- `VadDetector`：检测器接口，输入 PCM16 mono 音频帧和采样率，输出是否有人声。
+- `VadStateMachine`：状态机，将检测结果转换为 `SILENCE`、`SPEAKING`、`MAYBE_END`。
+
+已提供两个检测器：
+
+- `EnergyVadDetector`：无依赖能量阈值实现，用于本地开发、单元测试和安静环境兜底。
+- `WebRtcVadDetector`：WebRTC VAD 适配器，适合第一版真实端侧检测；需要安装兼容包，例如 `webrtcvad-wheels`。
+
+推荐演进路径：
+
+```text
+EnergyVadDetector -> WebRtcVadDetector -> Silero/Sherpa-ONNX VAD
+```
+
+端云分工保持明确：端侧负责低延迟 VAD、端点检测和 barge-in；云端只接收 `client.interrupt` 事件并停止模型输出。这样可以避免把实时打断建立在网络往返上，也能减少环境音上传。
+
+---
+
+## 开发 PC 音频测试
+
+Linux 开发机可先使用系统 ALSA 工具验证耳机和麦克风，不需要额外 Python 音频依赖。当前提供 `pc_audio_test.py`：
+
+```bash
+# 列出录音和播放设备
+python pc_audio_test.py devices
+
+# 播放 0.4 秒测试音
+python pc_audio_test.py beep --duration 0.4 --volume 0.15
+
+# 监听 2 秒麦克风输入，打印 RMS 和能量 VAD 判断
+python pc_audio_test.py listen --duration 2 --rms-threshold 500
+
+# 录制 1.5 秒麦克风音频并回放
+python pc_audio_test.py loopback --duration 1.5
+```
+
+默认使用 ALSA `default` 设备。需要指定设备时可传入：
+
+```bash
+python pc_audio_test.py listen --input-device hw:0,0
+python pc_audio_test.py beep --output-device hw:0,0
+```
 
 ---
 
@@ -244,12 +337,18 @@ python main.py
 ### Phase 2: 家庭端侧引擎实现 (Home Edge Node)
 - [x] 拆分端侧运行时、VAD、Jitter Buffer、Gateway Client 模块。
 - [x] 增加端侧 ASR、Fast NLU、本地 Home Assistant、TTS、唤醒会话模块边界。
+- [x] 完成端侧 Gateway Client 长连接、云端下行事件接收和文本兜底提交接口。
+- [x] 建立 VAD 检测器接口、能量阈值实现和 WebRTC VAD 适配器。
+- [x] 建立唤醒词检测器接口、openWakeWord/Porcupine 适配器和端侧音频循环骨架。
+- [x] 增加 `faster-whisper` 端侧 ASR 适配器，支持 tiny/base int8 短句识别。
 - [ ] 开发 Python/C++ 版本的端侧客户端完整循环。
-- [ ] 集成 `webrtcvad` 实现高灵敏度的语音端点检测。
-- [ ] 接入真实端侧 ASR（建议优先 Sherpa-ONNX 或 faster-whisper）。
-- [ ] 实现端侧麦克风录音与本地播放器 (`pyaudio`)。
+- [ ] 安装并联调真实唤醒词模型（openWakeWord、Porcupine 或 Sherpa-ONNX KWS）。
+- [ ] 安装并联调 `webrtcvad-wheels`，实现高灵敏度的真实语音端点检测。
+- [ ] 安装并联调真实端侧 ASR（第一版 `faster-whisper` tiny/base int8，后续 Sherpa-ONNX）。
+- [x] 实现开发 PC 麦克风录音与本地播放器测试入口（ALSA `arecord`/`aplay`）。
+- [ ] 实现生产端侧麦克风录音与本地播放器适配（`sounddevice`/`pyaudio` 或设备原生 SDK）。
 - [x] 实现 Jitter Buffer 缓冲池基础结构。
-- [ ] 完成端侧打断逻辑（检测到说话即刻停止播放并上报中断信号）。
+- [x] 完成端侧打断基础路径（检测到说话即刻清空 Jitter Buffer 并上报中断信号）。
 - [ ] 建立 Home Assistant area/entity 映射，替换当前简化槽位映射。
 
 ### Phase 3: 认知流与大模型集成 (Cognitive Engine & Omni Model)

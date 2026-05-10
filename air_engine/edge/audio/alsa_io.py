@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import asyncio
+import math
+import shutil
+import struct
+from collections.abc import AsyncIterator
+
+
+class AlsaPcmInput:
+    def __init__(
+        self,
+        device: str = "default",
+        sample_rate: int = 16000,
+        frame_duration_ms: int = 20,
+    ) -> None:
+        self.device = device
+        self.sample_rate = sample_rate
+        self.frame_duration_ms = frame_duration_ms
+        self.frame_bytes = sample_rate * frame_duration_ms // 1000 * 2
+        self._process: asyncio.subprocess.Process | None = None
+
+    async def frames(self) -> AsyncIterator[bytes]:
+        if shutil.which("arecord") is None:
+            raise RuntimeError("`arecord` is required for AlsaPcmInput.")
+
+        self._process = await asyncio.create_subprocess_exec(
+            "arecord",
+            "-q",
+            "-D",
+            self.device,
+            "-f",
+            "S16_LE",
+            "-c",
+            "1",
+            "-r",
+            str(self.sample_rate),
+            "-t",
+            "raw",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        assert self._process.stdout is not None
+
+        try:
+            while True:
+                frame = await self._process.stdout.readexactly(self.frame_bytes)
+                yield frame
+        except asyncio.IncompleteReadError:
+            return
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        if self._process and self._process.returncode is None:
+            self._process.terminate()
+            try:
+                await asyncio.wait_for(self._process.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                self._process.kill()
+                await self._process.wait()
+        self._process = None
+
+
+class AlsaPcmOutput:
+    def __init__(
+        self,
+        device: str = "default",
+        sample_rate: int = 16000,
+    ) -> None:
+        self.device = device
+        self.sample_rate = sample_rate
+
+    async def play_pcm(self, pcm_audio: bytes) -> None:
+        if shutil.which("aplay") is None:
+            raise RuntimeError("`aplay` is required for AlsaPcmOutput.")
+
+        process = await asyncio.create_subprocess_exec(
+            "aplay",
+            "-q",
+            "-D",
+            self.device,
+            "-f",
+            "S16_LE",
+            "-c",
+            "1",
+            "-r",
+            str(self.sample_rate),
+            "-t",
+            "raw",
+            stdin=asyncio.subprocess.PIPE,
+        )
+        assert process.stdin is not None
+        process.stdin.write(pcm_audio)
+        await process.stdin.drain()
+        process.stdin.close()
+        await process.wait()
+
+    async def play_test_tone(
+        self,
+        frequency_hz: float = 880.0,
+        duration_seconds: float = 0.5,
+        volume: float = 0.2,
+    ) -> None:
+        await self.play_pcm(
+            generate_sine_wave(
+                sample_rate=self.sample_rate,
+                frequency_hz=frequency_hz,
+                duration_seconds=duration_seconds,
+                volume=volume,
+            )
+        )
+
+
+def generate_sine_wave(
+    sample_rate: int,
+    frequency_hz: float,
+    duration_seconds: float,
+    volume: float,
+) -> bytes:
+    amplitude = int(max(0.0, min(volume, 1.0)) * 32767)
+    sample_count = int(sample_rate * duration_seconds)
+    return b"".join(
+        struct.pack(
+            "<h",
+            int(amplitude * math.sin(2 * math.pi * frequency_hz * index / sample_rate)),
+        )
+        for index in range(sample_count)
+    )
+
+
+def pcm_rms(pcm_frame: bytes) -> int:
+    sample_count = len(pcm_frame) // 2
+    if sample_count == 0:
+        return 0
+
+    total_square = 0
+    for index in range(0, len(pcm_frame) - 1, 2):
+        sample = int.from_bytes(pcm_frame[index : index + 2], "little", signed=True)
+        total_square += sample * sample
+
+    return int((total_square / sample_count) ** 0.5)
