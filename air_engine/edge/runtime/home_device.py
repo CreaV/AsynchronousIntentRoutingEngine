@@ -3,8 +3,8 @@ from __future__ import annotations
 import base64
 from typing import Any
 
-from air_engine.common.intents import IntentRoute
 from air_engine.common.protocol import ServerEventType
+from air_engine.common.routing import intent_result_to_request
 from air_engine.edge.asr.base import EdgeAsr
 from air_engine.edge.asr.mock_asr import MockAsr
 from air_engine.edge.audio.jitter_buffer import JitterBuffer
@@ -17,6 +17,7 @@ from air_engine.edge.audio.vad import (
 from air_engine.edge.client.gateway_client import GatewayClient
 from air_engine.edge.home_assistant.local_client import LocalHomeAssistantClient
 from air_engine.edge.nlu.intent_classifier import FastIntentClassifier
+from air_engine.edge.router.local_router import LocalIntentRouter
 from air_engine.edge.tts.base import EdgeTts
 from air_engine.edge.tts.console_tts import ConsoleTts
 from air_engine.edge.wake.session_mode import WakeSession
@@ -38,6 +39,7 @@ class HomeDeviceRuntime:
         self.asr = asr or MockAsr()
         self.tts = tts or ConsoleTts()
         self.home_assistant = home_assistant or LocalHomeAssistantClient.from_env()
+        self.local_router = LocalIntentRouter(self.home_assistant)
         self.intent_classifier = FastIntentClassifier()
         self.wake_session = WakeSession()
         self._is_playing_remote_audio = False
@@ -51,17 +53,20 @@ class HomeDeviceRuntime:
 
         text = await self.asr.transcribe(audio_chunks)
         intent = self.intent_classifier.classify(text)
+        request = intent_result_to_request(intent)
         self.wake_session.touch()
 
-        if intent.is_local_ready and intent.name == "home_assistant.call_service":
-            await self.home_assistant.execute_intent(intent.slots)
-            await self.tts.speak("已执行")
+        if intent.is_local_ready:
+            result = await self.local_router.route(request)
+            if result.handled:
+                if result.message:
+                    await self.tts.speak(result.message)
+                return
+
+        if request.is_rejected:
             return
 
-        if intent.route == IntentRoute.REJECT:
-            return
-
-        await self.gateway.send_text_for_cloud_fallback(text)
+        await self.gateway.send_text_for_cloud_fallback(request.text)
 
     async def handle_vad_frame(self, is_speech: bool) -> None:
         state = self.vad.update(is_speech)

@@ -94,6 +94,7 @@ graph TD
 - `ServerEventType`：云端下行事件，如 `response.created`、`response.audio.delta`。
 - `SessionContext`：会话上下文，后续用于注入家庭 ID、用户 ID、语言、系统提示词和 Home Assistant 状态。
 - `IntentResult`：端侧 NLU 输出，包括意图名、置信度、槽位和推荐路由。
+- `IntentRequest`：统一意图请求，归一化为 `domain`、`action`、`arguments` 和 `target`，用于承接端侧 NLU、云端 Tool Call、外部适配器等不同来源。
 
 ### `air_engine/cloud`
 
@@ -111,16 +112,17 @@ graph TD
 - `asr`：端侧 ASR 适配层，当前提供 `MockAsr`，后续可接入 faster-whisper、Sherpa-ONNX、Paraformer 等。
 - `nlu`：端侧快速意图分类和槽位抽取，用于明确家庭控制。
 - `home_assistant`：端侧本地 Home Assistant 客户端，低延迟执行服务调用。
+- `router`：端侧本地意图路由，当前支持 Home Assistant，后续扩展 MQTT、系统命令、本地脚本和其他控制域。
 - `tts`：端侧 TTS 适配层，当前提供控制台 Mock。
 - `client`：连接云端网关的 WebSocket 客户端。
 - `runtime`：端侧运行时，编排唤醒、ASR、NLU、本地执行、云端兜底、播放、打断、网络连接和重连。
 
 ## 端侧快速落域路径
 
-家庭控制不应该默认走云端大模型。端侧先完成 ASR 和轻量 NLU，当置信度达到 `0.85` 以上时直接调用 Home Assistant：
+家庭控制不应该默认走云端大模型。端侧先完成 ASR 和轻量 NLU，当置信度达到 `0.85` 以上时先归一化为 `IntentRequest`，再交给本地路由器执行：
 
 ```text
-麦克风 -> 唤醒/VAD -> 端侧 ASR -> Fast NLU -> 本地 Home Assistant -> 本地 TTS
+麦克风 -> 唤醒/VAD -> 端侧 ASR -> Fast NLU -> IntentRequest -> Local Router -> 本地执行 -> 本地 TTS
 ```
 
 典型命令：
@@ -132,6 +134,16 @@ graph TD
 
 ```text
 端侧 ASR 文本或音频 -> Cloud Gateway -> Cognitive Engine -> Omni Model -> Tool Router
+```
+
+核心协议不直接绑定 Home Assistant 或 Wyoming。Home Assistant、Wyoming、MQTT、HTTP API、系统脚本和闲聊模型都应作为输入/输出或工具适配层接入；AIR 自己的主路径保持“异步意图路由”抽象：
+
+```text
+IntentRequest
+  domain: home_assistant | mqtt | system | chat | external_api | unknown
+  action: call_service | publish | run | ask | search | ...
+  arguments: {...}
+  target: local | cloud | reject
 ```
 
 ## 唤醒词与闲聊模式
@@ -341,6 +353,7 @@ python main.py
 - [x] 建立 VAD 检测器接口、能量阈值实现和 WebRTC VAD 适配器。
 - [x] 建立唤醒词检测器接口、openWakeWord/Porcupine 适配器和端侧音频循环骨架。
 - [x] 增加 `faster-whisper` 端侧 ASR 适配器，支持 tiny/base int8 短句识别。
+- [x] 建立统一 `IntentRequest` 路由模型和端侧 `LocalIntentRouter`，避免核心路径绑定 Home Assistant/Wyoming。
 - [ ] 开发 Python/C++ 版本的端侧客户端完整循环。
 - [ ] 安装并联调真实唤醒词模型（openWakeWord、Porcupine 或 Sherpa-ONNX KWS）。
 - [ ] 安装并联调 `webrtcvad-wheels`，实现高灵敏度的真实语音端点检测。
@@ -357,7 +370,7 @@ python main.py
 - [ ] 实现动态上下文组装机制（家庭状态、System Prompt、用户画像注入）。
 - [ ] 实现大模型的 Function Calling 解析器。
 - [x] 增加 Home Assistant Tool Router 基础结构。
-- [ ] 开发 Agent Tool 路由，支持调用 Home Assistant 和外部 API（天气、日程、百科等）并将结果回调给模型。
+- [ ] 开发 Agent Tool 路由，将云端 LLM Tool Call 归一化为 `IntentRequest`，支持 Home Assistant、外部 API、MQTT、系统控制和闲聊任务。
 - [ ] 完善真实的上下文截断（Truncation）逻辑，对齐大模型记忆与实际播放进度。
 
 ### Phase 4: 生产环境部署 (Production Readiness)
