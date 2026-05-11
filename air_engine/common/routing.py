@@ -68,6 +68,17 @@ def intent_result_to_request(intent: IntentResult, source: str = "edge_nlu") -> 
             source=source,
         )
 
+    if intent.name.startswith("mqtt."):
+        return IntentRequest(
+            domain=IntentDomain.MQTT,
+            action=intent.name.removeprefix("mqtt."),
+            arguments=intent.slots,
+            target=_route_target(intent.route),
+            confidence=intent.confidence,
+            text=intent.text,
+            source=source,
+        )
+
     if intent.name in {"chat", "cloud.fallback"}:
         return IntentRequest(
             domain=IntentDomain.CHAT,
