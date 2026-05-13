@@ -6,6 +6,7 @@ from typing import Any
 from air_engine.common.routing import IntentDomain, IntentRequest, RouteTarget
 from air_engine.edge.home_assistant.local_client import LocalHomeAssistantClient
 from air_engine.edge.mqtt.local_client import LocalMqttClient
+from air_engine.edge.system.local_client import LocalSystemClient
 
 
 @dataclass(slots=True)
@@ -20,9 +21,11 @@ class LocalIntentRouter:
         self,
         home_assistant: LocalHomeAssistantClient,
         mqtt: LocalMqttClient | None = None,
+        system: LocalSystemClient | None = None,
     ) -> None:
         self.home_assistant = home_assistant
         self.mqtt = mqtt or LocalMqttClient.from_env()
+        self.system = system or LocalSystemClient.from_env()
 
     async def route(self, request: IntentRequest) -> LocalRouteResult:
         if request.target != RouteTarget.LOCAL:
@@ -33,6 +36,9 @@ class LocalIntentRouter:
 
         if request.domain == IntentDomain.MQTT:
             return await self._route_mqtt(request)
+
+        if request.domain == IntentDomain.SYSTEM:
+            return await self._route_system(request)
 
         return LocalRouteResult(
             handled=False,
@@ -70,4 +76,21 @@ class LocalIntentRouter:
             handled=True,
             message="已发送",
             payload={"mqtt": payload},
+        )
+
+    async def _route_system(self, request: IntentRequest) -> LocalRouteResult:
+        if request.action != "run":
+            return LocalRouteResult(
+                handled=False,
+                message=f"Unsupported system action: {request.action}",
+            )
+
+        payload = await self.system.run_action(
+            name=str(request.arguments["name"]),
+            arguments=request.arguments.get("arguments", {}),
+        )
+        return LocalRouteResult(
+            handled=bool(payload.get("allowed")),
+            message="已执行" if payload.get("allowed") else payload.get("reason"),
+            payload={"system": payload},
         )

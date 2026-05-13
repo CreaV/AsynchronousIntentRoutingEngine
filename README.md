@@ -113,7 +113,8 @@ graph TD
 - `nlu`：端侧快速意图分类和槽位抽取，用于明确家庭控制。
 - `home_assistant`：端侧本地 Home Assistant 客户端，低延迟执行服务调用。
 - `mqtt`：端侧 MQTT 客户端，用于本地局域网设备、DIY 控制器和非 Home Assistant 自动化。
-- `router`：端侧本地意图路由，当前支持 Home Assistant 和 MQTT，后续扩展系统命令、本地脚本和其他控制域。
+- `system`：端侧系统动作客户端，只允许执行显式白名单里的固定命令，用于本地脚本、桌面自动化和设备命令。
+- `router`：端侧本地意图路由，当前支持 Home Assistant、MQTT 和系统白名单动作，后续扩展更多控制域。
 - `tts`：端侧 TTS 适配层，当前提供控制台 Mock。
 - `client`：连接云端网关的 WebSocket 客户端。
 - `runtime`：端侧运行时，编排唤醒、ASR、NLU、本地执行、云端兜底、播放、打断、网络连接和重连。
@@ -161,6 +162,21 @@ export MQTT_CLIENT_ID="air-edge"
 
 ```text
 IntentRequest(domain=mqtt, action=publish, arguments={topic, payload, qos, retain})
+```
+
+系统动作必须通过白名单配置，不允许从意图里直接传任意 shell 命令：
+
+```bash
+export AIR_SYSTEM_ACTIONS='{
+  "screen_off": {"command": ["xset", "dpms", "force", "off"], "timeout_seconds": 3},
+  "say_ready": {"command": ["printf", "ready"], "timeout_seconds": 1}
+}'
+```
+
+当前本地系统路由支持：
+
+```text
+IntentRequest(domain=system, action=run, arguments={name, arguments})
 ```
 
 ## 唤醒词与闲聊模式
@@ -372,6 +388,7 @@ python main.py
 - [x] 增加 `faster-whisper` 端侧 ASR 适配器，支持 tiny/base int8 短句识别。
 - [x] 建立统一 `IntentRequest` 路由模型和端侧 `LocalIntentRouter`，避免核心路径绑定 Home Assistant/Wyoming。
 - [x] 增加端侧 MQTT 本地控制适配器，支持 `mqtt.publish` 路由。
+- [x] 增加端侧系统白名单动作适配器，支持固定本地脚本/命令路由。
 - [ ] 开发 Python/C++ 版本的端侧客户端完整循环。
 - [ ] 安装并联调真实唤醒词模型（openWakeWord、Porcupine 或 Sherpa-ONNX KWS）。
 - [ ] 安装并联调 `webrtcvad-wheels`，实现高灵敏度的真实语音端点检测。
