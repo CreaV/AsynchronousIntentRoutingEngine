@@ -31,6 +31,7 @@ class HomeDeviceRuntime:
         tts: EdgeTts | None = None,
         home_assistant: LocalHomeAssistantClient | None = None,
         vad_detector: VadDetector | None = None,
+        cloud_fallback_enabled: bool = True,
     ) -> None:
         self.gateway = GatewayClient(gateway_url)
         self.vad = VadStateMachine()
@@ -42,6 +43,7 @@ class HomeDeviceRuntime:
         self.local_router = LocalIntentRouter(self.home_assistant)
         self.intent_classifier = FastIntentClassifier()
         self.wake_session = WakeSession()
+        self.cloud_fallback_enabled = cloud_fallback_enabled
         self._is_playing_remote_audio = False
 
     async def run(self) -> None:
@@ -64,6 +66,10 @@ class HomeDeviceRuntime:
                 return
 
         if request.is_rejected:
+            return
+
+        if not self.cloud_fallback_enabled:
+            await self.tts.speak("需要云端处理")
             return
 
         await self.gateway.send_text_for_cloud_fallback(request.text)

@@ -279,6 +279,9 @@ python pc_audio_test.py beep --duration 0.4 --volume 0.15
 # 监听 2 秒麦克风输入，打印 RMS 和能量 VAD 判断
 python pc_audio_test.py listen --duration 2 --rms-threshold 500
 
+# 使用 WebRTC VAD 监听麦克风输入
+/home/luo/pyvenv/base/bin/python pc_audio_test.py listen --duration 2 --vad webrtc --webrtc-aggressiveness 2
+
 # 录制 1.5 秒麦克风音频并回放
 python pc_audio_test.py loopback --duration 1.5
 ```
@@ -288,6 +291,75 @@ python pc_audio_test.py loopback --duration 1.5
 ```bash
 python pc_audio_test.py listen --input-device hw:0,0
 python pc_audio_test.py beep --output-device hw:0,0
+```
+
+当前开发机如果 PipeWire 只显示 `Dummy Output`，可以绕过 PipeWire，直接使用 ALSA PCH 模拟声卡：
+
+```bash
+/home/luo/pyvenv/base/bin/python pc_audio_test.py listen --input-device plughw:0,0 --duration 5 --vad webrtc
+/home/luo/pyvenv/base/bin/python pc_audio_test.py beep --output-device plughw:0,0 --duration 0.4 --volume 0.12
+/home/luo/pyvenv/base/bin/python pc_audio_test.py loopback --input-device plughw:0,0 --output-device plughw:0,0 --duration 3
+```
+
+如果麦克风 RMS 长时间接近 `32768`，说明录音增益过高，可以先降低声卡 capture 增益：
+
+```bash
+amixer -c 0 sset 'Capture' 35% cap
+amixer -c 0 sset 'Front Mic Boost' 0
+amixer -c 0 sset 'Rear Mic Boost' 0
+```
+
+USB 全向麦克风当前识别为 `Jabra SPEAK 410 USB`，ALSA 输入/输出设备名为：
+
+```text
+plughw:CARD=USB,DEV=0
+```
+
+可直接用于本地测试：
+
+```bash
+python pc_audio_test.py listen --input-device plughw:CARD=USB,DEV=0 --duration 5 --vad webrtc
+python pc_audio_test.py beep --output-device plughw:CARD=USB,DEV=0 --duration 0.4 --volume 0.12
+python pc_audio_test.py loopback --input-device plughw:CARD=USB,DEV=0 --output-device plughw:CARD=USB,DEV=0 --duration 3
+```
+
+如果 USB 麦克风输入偏小，可提高它的 capture 音量：
+
+```bash
+amixer -c 2 sset 'Mic' 80% cap
+```
+
+---
+
+## 开发 PC 端侧语音循环
+
+`pc_voice_loop.py` 用于在开发 PC 上跑端侧主链路：
+
+```text
+ALSA Mic -> WakeSession -> WebRTC VAD -> UtteranceBuffer -> ASR -> Fast NLU -> Local Router / Cloud Fallback
+```
+
+默认使用 USB 全向麦克风、手动唤醒一次、Mock ASR 文本“打开客厅灯”，适合先验证音频端点和本地路由：
+
+```bash
+python pc_voice_loop.py \
+  --input-device plughw:CARD=USB,DEV=0 \
+  --asr mock \
+  --mock-text "打开客厅灯" \
+  --no-cloud-fallback \
+  --max-utterances 1
+```
+
+接入 `faster-whisper` 后可做真实短句识别：
+
+```bash
+python pc_voice_loop.py \
+  --input-device plughw:CARD=USB,DEV=0 \
+  --asr faster-whisper \
+  --whisper-model tiny \
+  --whisper-compute-type int8 \
+  --no-cloud-fallback \
+  --max-utterances 1
 ```
 
 ---
@@ -359,6 +431,12 @@ export HOME_ASSISTANT_TOKEN="<long-lived-access-token>"
 pip install -r requirements.txt
 ```
 
+当前开发机建议使用已有基础虚拟环境：
+
+```bash
+/home/luo/pyvenv/base/bin/python -m pip install -r requirements.txt
+```
+
 ### 2. 启动服务
 ```bash
 python main.py
@@ -389,9 +467,10 @@ python main.py
 - [x] 建立统一 `IntentRequest` 路由模型和端侧 `LocalIntentRouter`，避免核心路径绑定 Home Assistant/Wyoming。
 - [x] 增加端侧 MQTT 本地控制适配器，支持 `mqtt.publish` 路由。
 - [x] 增加端侧系统白名单动作适配器，支持固定本地脚本/命令路由。
-- [ ] 开发 Python/C++ 版本的端侧客户端完整循环。
+- [x] 增加开发 PC 端侧语音循环入口，串联 ALSA 输入、VAD、ASR、NLU 和本地路由。
+- [ ] 开发生产级 Python/C++ 端侧客户端完整循环。
 - [ ] 安装并联调真实唤醒词模型（openWakeWord、Porcupine 或 Sherpa-ONNX KWS）。
-- [ ] 安装并联调 `webrtcvad-wheels`，实现高灵敏度的真实语音端点检测。
+- [x] 安装并联调 `webrtcvad-wheels`，实现 WebRTC VAD 麦克风测试入口。
 - [ ] 安装并联调真实端侧 ASR（第一版 `faster-whisper` tiny/base int8，后续 Sherpa-ONNX）。
 - [x] 实现开发 PC 麦克风录音与本地播放器测试入口（ALSA `arecord`/`aplay`）。
 - [ ] 实现生产端侧麦克风录音与本地播放器适配（`sounddevice`/`pyaudio` 或设备原生 SDK）。

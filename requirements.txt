@@ -1,3 +1,8 @@
 fastapi
 uvicorn
 websockets
+webrtcvad-wheels
+paho-mqtt
+faster-whisper
+openwakeword
+pvporcupine
