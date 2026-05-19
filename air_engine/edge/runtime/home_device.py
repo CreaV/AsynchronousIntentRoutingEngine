@@ -3,8 +3,9 @@ from __future__ import annotations
 import base64
 from typing import Any
 
+from air_engine.common.intents import IntentResult
 from air_engine.common.protocol import ServerEventType
-from air_engine.common.routing import intent_result_to_request
+from air_engine.common.routing import IntentRequest, intent_result_to_request
 from air_engine.edge.asr.base import EdgeAsr
 from air_engine.edge.asr.mock_asr import MockAsr
 from air_engine.edge.audio.jitter_buffer import JitterBuffer
@@ -56,6 +57,7 @@ class HomeDeviceRuntime:
         text = await self.asr.transcribe(audio_chunks)
         intent = self.intent_classifier.classify(text)
         request = intent_result_to_request(intent)
+        await self.handle_route_decision(text, intent, request)
         self.wake_session.touch()
 
         if intent.is_local_ready:
@@ -73,6 +75,14 @@ class HomeDeviceRuntime:
             return
 
         await self.gateway.send_text_for_cloud_fallback(request.text)
+
+    async def handle_route_decision(
+        self,
+        text: str,
+        intent: IntentResult,
+        request: IntentRequest,
+    ) -> None:
+        pass
 
     async def handle_vad_frame(self, is_speech: bool) -> None:
         state = self.vad.update(is_speech)

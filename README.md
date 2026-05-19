@@ -1,13 +1,15 @@
 # Asynchronous Intent Routing Engine
 
-面向家庭环境的异步意图路由引擎。系统采用“端侧快速落域 + 云端复杂认知兜底”的混合架构：端侧负责唤醒、ASR、轻量 NLU、Home Assistant 本地控制、播放和打断；云端负责复杂对话、多轮推理、模型适配和跨服务工具调用。
+面向家庭环境的异步意图路由引擎。系统采用“端侧快速落域 + 云端实时语音 + LLM Agent + Skills/MCP 工具层”的混合架构：端侧负责唤醒、ASR、轻量 NLU、Home Assistant 本地控制、播放和打断；云端负责实时语音模型、复杂规划、多轮推理、技能扩展和跨服务工具调用。
 
 ## 新架构目标
 
 1. **迁移到家庭环境**：以 Home Assistant 作为家庭设备、实体状态和服务调用的统一控制面。
 2. **端侧优先响应**：灯光、空调、窗帘等明确家庭控制命令在端侧完成 ASR/NLU 后直接调用 Home Assistant，避免每次都上云。
-3. **云端与端侧分层**：云端处理复杂模型、上下文、工具调用和会话；端侧处理音频 IO、唤醒、ASR、VAD、Jitter Buffer、播放中断。
-4. **协议和实现解耦**：公共协议和意图结果放在 `common`，云端和端侧通过事件协议交互。
+3. **Omni 负责实时语音体验**：Gemini Live / Omni 模型负责低延迟语音输入输出、barge-in、闲聊和最终播报，不承担所有复杂规划。
+4. **LLM Agent 负责复杂任务**：模糊、多步、需要查状态或需要追问的任务进入 LLM-driven agent loop。
+5. **Skills/MCP 负责能力扩展**：Home Assistant、MQTT、系统动作、外部 API 和未来 MCP server 统一抽象为 Tool/Skill，由 AIR 执行和审计。
+6. **协议和实现解耦**：公共协议和意图结果放在 `common`，云端和端侧通过事件协议交互。
 
 ## 总体架构蓝图
 
@@ -48,21 +50,32 @@ graph TD
         ConnMgr[Connection Manager]
         AsyncQueue[(双向 Async Queue <br/> 接收/发送解耦)]
         Context[动态上下文注入 <br/> System Prompt, 家庭状态等]
-        ToolRouter[Function Call 路由 <br/> Home Assistant / 外部服务]
+        RoutePolicy[Route Policy <br/> fast / agent / chat]
+        FastLoop[Fast Control Loop <br/> 确定性低延迟控制]
+        AgentLoop[LLM Agent Loop <br/> plan / tool / observe / final]
+        SkillRegistry[Skill Registry / Tool Executor <br/> Home Assistant / MQTT / MCP]
         
         ConnMgr <--> AsyncQueue
         AsyncQueue --> Context
+        Context --> RoutePolicy
+        RoutePolicy --> FastLoop
+        RoutePolicy --> AgentLoop
+        FastLoop --> SkillRegistry
+        AgentLoop --> SkillRegistry
     end
-    class ConnMgr,AsyncQueue,Context,ToolRouter engine
+    class ConnMgr,AsyncQueue,Context,RoutePolicy,FastLoop,AgentLoop,SkillRegistry engine
 
-    subgraph "4. Omni Model Foundation (大模型基座)"
-        Omni((原生多模态流式 API <br/> e.g., Qwen-Omni))
+    subgraph "4. Cloud Cognitive Backend (云端认知后端)"
+        Omni((Realtime Voice Backend <br/> Gemini Live / Omni))
+        Planner((Planner LLM Backend <br/> Gemini / OpenAI / Qwen / Ollama))
+        Cascaded((Cascaded Voice Backend <br/> ASR + LLM + TTS))
     end
-    class Omni model
+    class Omni,Planner,Cascaded model
 
     HA((Home Assistant <br/> 状态查询 / 服务调用))
+    MCP((MCP Servers <br/> Files / Web / Calendar / Custom))
     API((外部系统 API <br/> 天气、百科、日程))
-    class API external
+    class API,MCP external
     class HA external
 
     %% 跨层数据流转
@@ -74,15 +87,18 @@ graph TD
     
     LB <--> ConnMgr
     
-    Context -- "合并音频与家庭状态" --> Omni
+    RoutePolicy -- "闲聊 / 实时语音" --> Omni
+    RoutePolicy -- "复杂规划" --> Planner
     Omni -- "流式返回 Audio / Text / Tool" --> AsyncQueue
+    Planner -- "plan / tool choice / final text" --> AgentLoop
+    AgentLoop -- "final text" --> Omni
     
     %% 打断与工具调用控制流
     AsyncQueue -.-> |"截断指令 (打断模型)"| Omni
-    Omni -.-> |"Tool Call 请求"| ToolRouter
-    ToolRouter <--> |"控制家庭设备"| HA
-    ToolRouter <--> |"执行第三方服务"| API
-    ToolRouter -.-> |"回调执行结果"| Omni
+    SkillRegistry <--> |"控制家庭设备"| HA
+    SkillRegistry <--> |"MCP 工具"| MCP
+    SkillRegistry <--> |"执行第三方服务"| API
+    SkillRegistry -.-> |"Observation / Tool Result"| AgentLoop
 ```
 
 ## 模块边界
@@ -101,7 +117,9 @@ graph TD
 云端能力，拆成四个子域：
 - `gateway`：预留给鉴权、路由、连接入口和负载均衡适配。
 - `engine`：会话生命周期、双向队列、中断、上下文注入和工具调用编排。
-- `models`：模型适配层。当前保留 `MockOmniModel`，后续接入 Qwen-Omni-Realtime、OpenAI Realtime 或其他多模态模型。
+- `agent`：云端任务编排层。当前实现的是确定性 `FastHomeControlLoop` 雏形，后续会扩展为 LLM-driven agent loop。
+- `skills`：技能注册表和工具执行层，当前提供 `ToolSpec`、`SkillRegistry`、`ToolExecutor` 和 Home Assistant skill adapter；后续接 MQTT、System、外部 API 和 MCP。
+- `models`：云端认知后端适配层。当前支持 `MockStreamingBackend`、级联式 `ASR -> LLM -> TTS` 骨架和 Gemini Live 原生音频后端骨架。
 - `home_assistant`：Home Assistant REST/WebSocket API 客户端和工具路由。
 
 ### `air_engine/edge`
@@ -135,7 +153,7 @@ graph TD
 当端侧识别为空、置信度不足、涉及多轮推理或明显闲聊时，才进入云端兜底：
 
 ```text
-端侧 ASR 文本或音频 -> Cloud Gateway -> Cognitive Engine -> Omni Model -> Tool Router
+端侧 ASR 文本或音频 -> Cloud Gateway -> Cognitive Engine -> Cloud Cognitive Backend -> Tool Router
 ```
 
 核心协议不直接绑定 Home Assistant 或 Wyoming。Home Assistant、Wyoming、MQTT、HTTP API、系统脚本和闲聊模型都应作为输入/输出或工具适配层接入；AIR 自己的主路径保持“异步意图路由”抽象：
@@ -177,6 +195,144 @@ export AIR_SYSTEM_ACTIONS='{
 
 ```text
 IntentRequest(domain=system, action=run, arguments={name, arguments})
+```
+
+## 云端模型后端策略
+
+云端模型层不绑定单一模型形态。AIR 协议层统一处理音频、文本、工具调用和打断；模型后端可以替换为两类实现：
+
+```text
+StreamingCognitiveBackend
+  ├── GeminiLiveBackend       # 原生多模态音频：audio/text -> Gemini Live -> audio/text/tool
+  └── CascadedVoiceBackend    # 级联链路：ASR -> LLM -> TTS
+```
+
+近期重点实现 Gemini Live API 链路，因为它和 AIR 的实时音频、barge-in、工具调用目标最匹配。Google 官方 Live API 文档说明其输入支持 16kHz little-endian PCM，输出为 24kHz little-endian PCM，并通过有状态 WebSocket 工作；也支持 barge-in、tool use、transcription、proactive audio 和 affective dialog。
+
+同时保留 `ASR -> LLM -> TTS` 后端，因为它更容易调试和替换：
+
+```text
+Cloud ASR     faster-whisper / sherpa-onnx / cloud STT
+Cloud LLM     Gemini / OpenAI / Qwen / Ollama
+Cloud TTS     Piper / Edge TTS / CosyVoice / cloud TTS
+```
+
+后端通过环境变量选择：
+
+```bash
+export AIR_CLOUD_BACKEND="mock"          # 默认，本地协议验证
+export AIR_CLOUD_BACKEND="cascaded"      # ASR -> LLM -> TTS 骨架
+export AIR_CLOUD_BACKEND="gemini_live"   # Gemini Live 原生音频
+```
+
+Gemini Live 后端配置：
+
+```bash
+export GEMINI_API_KEY="<api-key>"
+export GEMINI_LIVE_MODEL="gemini-live-2.5-flash-preview-native-audio"
+export GEMINI_LIVE_RESPONSE_MODALITY="AUDIO"
+export AIR_SYSTEM_PROMPT="你是 AIR 家庭助手。家庭控制必须优先使用工具。"
+export AIR_CLOUD_TOOL_GATE="1"
+export AIR_LLM_AGENT_ENABLED="1"
+export AIR_PLANNER_BACKEND="gemini"
+export GEMINI_PLANNER_MODEL="gemini-3.1-flash-lite"
+export GEMINI_PLANNER_TEMPERATURE="0.1"
+```
+
+`AIR_CLOUD_TOOL_GATE` 默认开启。它当前启用的是第一版 **确定性 FastHomeControlLoop**，不是完整 LLM agent：云端收到明确家庭控制文本时，先用 Fast NLU 判断目标技能，再按 `search_entities -> call_service` 的步骤调用 Home Assistant 工具，最后把工具结果交给 Gemini Live 生成自然语言/语音回复。这样控制路径不依赖大模型是否稳定选择 function call。
+
+复杂、模糊、多步、需要查多个状态或需要追问的任务会进入 **LLM-driven AgentLoop**。当前已加入 `LLMAgentLoop`、`Planner` 接口和 `GeminiPlanner` adapter；设置 `AIR_LLM_AGENT_ENABLED=1` 且 `AIR_PLANNER_BACKEND=gemini` 后，未命中 fast path 的文本会由 `gemini-3.1-flash-lite` 规划下一步 tool/final action。
+
+Planner 的输出不是直接执行。`LLMAgentLoop` 会先做一层本地归一化和审计：例如 `home_assistant.search_entities` 漏填 `domain` 时，会根据用户文本把“灯”补成 `domain=light`，把“空调/温度”补成 `domain=climate`，并补齐默认 `limit`。这层逻辑用于降低模型漏参导致的误搜，例如避免“书房灯状态”误命中 Home Assistant 的 `button.*` 亮度按钮。
+
+```text
+user text
+-> RoutePolicy
+-> Planner LLM
+-> ToolExecutor / SkillRegistry / MCP
+-> observation
+-> repeat max_steps
+-> final answer
+-> voice.output_text log
+-> Gemini Live / TTS 严格播报
+```
+
+因此 Omni 模型不承担全部 agent 能力。Omni 负责实时语音、打断和最终播报；Planner LLM 负责复杂规划；AIR 的 Skill/Tool 层负责权限、参数校验、执行和审计。对于已经由 Agent 得到的最终文本，服务端会记录 `voice.output_text`，并把文本包装成严格朗读指令交给 Gemini Live，尽量保证日志里的结果和实际语音播报一致。
+
+## 云端路由与 Agent 策略
+
+AIR 云端按任务复杂度分流：
+
+```text
+RoutePolicy
+  ├── FastHomeControlLoop
+  │   ├── 无 LLM
+  │   ├── 确定性 NLU + 工具执行
+  │   └── 适合：打开书房灯、关闭客厅灯
+  │
+  ├── LLMAgentLoop
+  │   ├── Planner LLM
+  │   ├── plan -> tool -> observe -> final
+  │   └── 适合：模糊、多步、条件判断、需要追问
+  │
+  └── Chat / Voice
+      ├── Gemini Live / Omni
+      └── 适合：闲聊、解释、最终语音回复
+```
+
+当前已实现的是 `FastHomeControlLoop` 雏形。它没有本地 LLM，依靠规则/NLU/工具结果推进步骤，可展示和审计；它不会替代未来的 LLM agent。
+
+当前 `LLMAgentLoop` 已有骨架：
+
+```text
+Planner.next_action(user_text, observations, available_tools)
+-> PlannerAction.tool(...)
+-> normalize/search params/domain
+-> ToolExecutor.handle_tool_call(...)
+-> observation
+-> PlannerAction.final(...)
+```
+
+当前已接入 `GeminiPlanner`，通过普通文本 `generate_content` 调用 `gemini-3.1-flash-lite`，要求模型只返回结构化 JSON action：
+
+```json
+{"kind":"tool","tool_name":"home_assistant.search_entities","arguments":{"query":"书房灯","domain":"light"}}
+```
+
+或：
+
+```json
+{"kind":"final","final_text":"书房灯当前不可用。"}
+```
+
+后续可以继续增加 OpenAI / Qwen / Ollama planner adapter，而不改 `LLMAgentLoop`。
+
+Agent 轨迹通过服务端日志输出：
+
+```text
+fast_home_control.trace step=1 event=start
+fast_home_control.trace step=2 event=route
+fast_home_control.trace step=3 event=search_entities
+agent.tool_call name=home_assistant.search_entities
+agent.tool_result name=home_assistant.search_entities
+fast_home_control.trace step=4 event=resolved_target
+fast_home_control.trace step=5 event=call_service
+agent.tool_call name=home_assistant.call_service
+agent.tool_result name=home_assistant.call_service
+fast_home_control.trace step=6 event=finish
+```
+
+LLM Agent 路径会额外输出 planner 和工具执行细节：
+
+```text
+llm_agent.trace event=start
+gemini_planner.raw text={"kind":"tool",...}
+llm_agent.trace event=planner_action
+llm_agent.trace event=planner_action_normalized
+llm_agent.tool_call name=home_assistant.search_entities args={'query':'书房灯','domain':'light','limit':5}
+llm_agent.tool_result name=home_assistant.search_entities result=...
+llm_agent.voice_final_text text=...
+voice.output_text route=llm_agent text=...
 ```
 
 ## 唤醒词与闲聊模式
@@ -237,7 +393,7 @@ asr = FasterWhisperAsr(
 打断是实时流架构中体验最关键的一环：
 1. **端侧判定**：设备正在播放云端返回音频时，VAD 突然检测到用户开始说话（SPEAKING）。
 2. **端侧动作**：立刻清空本地音频播放队列（Jitter Buffer）停止播放，并向云端发送控制帧 `{"type": "client.interrupt"}`。
-3. **云端动作**：认知引擎收到中断信号，立刻切断/清空向端侧下发音频的 Async Queue，并向 Omni 模型发送截断指令，对齐上下文记忆。
+3. **云端动作**：认知引擎收到中断信号，立刻切断/清空向端侧下发音频的 Async Queue，并向云端认知后端发送截断指令，对齐上下文记忆。
 
 ---
 
@@ -336,7 +492,7 @@ amixer -c 2 sset 'Mic' 80% cap
 `pc_voice_loop.py` 用于在开发 PC 上跑端侧主链路：
 
 ```text
-ALSA Mic -> WakeSession -> WebRTC VAD -> UtteranceBuffer -> ASR -> Fast NLU -> Local Router / Cloud Fallback
+ALSA Mic -> WakeSession -> VAD -> UtteranceBuffer -> ASR -> Fast NLU -> Local Router / Cloud Fallback
 ```
 
 默认使用 USB 全向麦克风、手动唤醒一次、Mock ASR 文本“打开客厅灯”，适合先验证音频端点和本地路由：
@@ -358,9 +514,60 @@ python pc_voice_loop.py \
   --asr faster-whisper \
   --whisper-model tiny \
   --whisper-compute-type int8 \
+  --language zh \
   --no-cloud-fallback \
+  --max-utterances 1 \
+  --vad-debug
+```
+
+脚本默认打印关键调试线：
+
+```text
+[asr:text] 端侧 ASR 识别文本
+[route] intent=... target=local|cloud|reject domain=... action=...
+[cloud:tool] ...
+[cloud:audio] first chunk
+```
+
+连接云端 Gemini Live 后端时，`pc_voice_loop.py` 会打印云端文本/工具事件，并把 `response.audio.delta` 按 Gemini Live 的 24kHz PCM 输出到本机播放器。开发 PC 上建议输入用 USB 麦克风的 `plughw`，输出用 `default`，让 PipeWire/ALSA 处理录放并发：
+
+```bash
+python pc_voice_loop.py \
+  --input-device plughw:CARD=USB,DEV=0 \
+  --output-device default \
+  --output-sample-rate 24000 \
+  --asr mock \
+  --mock-text "给我讲个笑话" \
   --max-utterances 1
 ```
+
+如果只想看字幕/工具事件，不播放云端音频：
+
+```bash
+python pc_voice_loop.py \
+  --input-device plughw:CARD=USB,DEV=0 \
+  --asr mock \
+  --mock-text "给我讲个笑话" \
+  --no-play-cloud-audio \
+  --max-utterances 1
+```
+
+如果只想测云端模型、提示词、工具调用或音频输出，不经过麦克风/VAD/ASR，可直接发送文本到 `main.py` 的 WebSocket：
+
+```bash
+python cloud_text_test.py "给我讲个短笑话，一句话说完" \
+  --output-device default \
+  --output-sample-rate 24000
+```
+
+控制类文本会先经过 FastHomeControlLoop：
+
+```bash
+python cloud_text_test.py "打开客厅灯" \
+  --output-device default
+```
+
+如果用户说“打开书房灯”，当前 FastHomeControlLoop 会先调用 `home_assistant.search_entities(query="书房灯", domain="light")`。如果只有一个候选，或最高分候选明显领先，会继续调用 `home_assistant.call_service`；如果没有候选或候选不明确，则停止执行并让模型说明需要更明确的目标。
 
 ---
 
@@ -373,11 +580,22 @@ export HOME_ASSISTANT_URL="http://homeassistant.local:8123"
 export HOME_ASSISTANT_TOKEN="<long-lived-access-token>"
 ```
 
-当前预留了两个工具入口：
+当前预留了四个工具入口：
 - `home_assistant.get_states`：获取 Home Assistant 全量实体状态。
+- `home_assistant.get_state`：获取单个 Home Assistant 实体状态。
+- `home_assistant.search_entities`：按中文名称、区域或 entity_id 搜索实体，用于把“书房灯”解析为真实 `entity_id`。
 - `home_assistant.call_service`：调用 Home Assistant 服务，例如 `light.turn_on`、`climate.set_temperature`。
 
-后续模型 Function Calling 只需要输出上述工具名和参数，`HomeAssistantToolRouter` 会负责转发到 Home Assistant。
+模型 Function Calling、FastHomeControlLoop 或 LLM AgentLoop 只需要输出上述工具名和参数，`HomeAssistantToolRouter` 会负责转发到 Home Assistant。`home_assistant.call_service` 当前要求 `service_data` 包含 `entity_id`、`area_id` 或 `device_id`。
+
+`LLMAgentLoop` 会在执行 planner action 前做 Home Assistant 参数归一化。当前已支持按自然语言推断常见 domain：
+- 灯、台灯、筒灯、射灯、light -> `light`
+- 空调、温度、制冷、制热、climate -> `climate`
+- 窗帘、卷帘、cover -> `cover`
+- 开关、插座、switch -> `switch`
+- 传感器、sensor -> `sensor`
+
+这样 planner 即使只返回 `{"query":"书房灯"}`，执行前也会被补成 `{"query":"书房灯","domain":"light","limit":5}`，避免跨 domain 候选污染后续推理。
 
 ## 文件架构
 
@@ -392,14 +610,24 @@ export HOME_ASSISTANT_TOKEN="<long-lived-access-token>"
     │   └── protocol.py
     ├── cloud
     │   ├── app.py
+    │   ├── agent
+    │   │   ├── fast_home_control.py
+    │   │   ├── loop.py
+    │   │   └── router.py
     │   ├── engine
     │   │   ├── connection_manager.py
     │   │   └── session.py
     │   ├── home_assistant
     │   │   ├── client.py
     │   │   └── tools.py
-    │   └── models
-    │       └── mock_omni.py
+    │   ├── models
+    │   │   ├── factory.py
+    │   │   └── gemini_live.py
+    │   └── skills
+    │       ├── executor.py
+    │       ├── home_assistant.py
+    │       ├── registry.py
+    │       └── types.py
     └── edge
         ├── audio
         │   ├── jitter_buffer.py
@@ -471,20 +699,35 @@ python main.py
 - [ ] 开发生产级 Python/C++ 端侧客户端完整循环。
 - [ ] 安装并联调真实唤醒词模型（openWakeWord、Porcupine 或 Sherpa-ONNX KWS）。
 - [x] 安装并联调 `webrtcvad-wheels`，实现 WebRTC VAD 麦克风测试入口。
-- [ ] 安装并联调真实端侧 ASR（第一版 `faster-whisper` tiny/base int8，后续 Sherpa-ONNX）。
+- [x] 安装并联调真实端侧 ASR（第一版 `faster-whisper` tiny/base int8，后续 Sherpa-ONNX）。
 - [x] 实现开发 PC 麦克风录音与本地播放器测试入口（ALSA `arecord`/`aplay`）。
 - [ ] 实现生产端侧麦克风录音与本地播放器适配（`sounddevice`/`pyaudio` 或设备原生 SDK）。
 - [x] 实现 Jitter Buffer 缓冲池基础结构。
 - [x] 完成端侧打断基础路径（检测到说话即刻清空 Jitter Buffer 并上报中断信号）。
 - [ ] 建立 Home Assistant area/entity 映射，替换当前简化槽位映射。
 
-### Phase 3: 认知流与大模型集成 (Cognitive Engine & Omni Model)
+### Phase 3: 认知流与大模型集成 (Cognitive Engine & Cloud Backends)
 - [x] 拆分模型适配层和认知会话层。
-- [ ] 接入真实的流式多模态大模型 API (如 Qwen-Omni-Realtime)。
+- [x] 将云端模型层抽象为 `StreamingCognitiveBackend`，支持 mock、Gemini Live 和 ASR+LLM+TTS 两种真实形态。
+- [x] 增加 Gemini Live API 后端骨架，作为当前优先多模态实时链路。
+- [x] 增加 `CascadedVoiceBackend` 骨架，保留 ASR+LLM+TTS 可替换路径。
+- [x] 联调 Gemini Live API 的真实文本输入与音频输出。
+- [ ] 联调 Gemini Live API 的真实音频输入、转写和工具调用。
 - [ ] 实现动态上下文组装机制（家庭状态、System Prompt、用户画像注入）。
-- [ ] 实现大模型的 Function Calling 解析器。
+- [x] 实现 Gemini Live Function Calling 解析、工具响应回传和 `response.tool_result` 调试事件。
+- [x] 增加第一版 Python FastHomeControlLoop，明确家庭控制先走 `search_entities -> call_service`，再交给 Gemini 语音总结。
 - [x] 增加 Home Assistant Tool Router 基础结构。
-- [ ] 开发 Agent Tool 路由，将云端 LLM Tool Call 归一化为 `IntentRequest`，支持 Home Assistant、MQTT、外部 API、系统控制和闲聊任务。
+- [x] 增加 `home_assistant.search_entities`，支持从 HA states 中搜索实体候选。
+- [x] 增加 `home_assistant.get_state`，支持 LLM Agent 查询单个实体状态。
+- [x] 增加 `SkillRegistry` 和 `ToolExecutor`，统一 Home Assistant 工具入口，预留 MQTT、System、外部 API 和 MCP adapter。
+- [x] 增加 LLM-driven AgentLoop 骨架、Planner 协议和 MockPlanner，支持 plan/tool/observe/final 的控制结构。
+- [x] 接入 Gemini 文本 Planner adapter，使用 `gemini-3.1-flash-lite` 输出结构化 tool/final action。
+- [x] 增加 LLM Agent 工具参数归一化，支持 Home Assistant 常见 domain 推断和默认 search limit。
+- [x] 增加 `voice.output_text` 日志和 Agent final text 严格播报提示，便于对齐日志与实际语音输出。
+- [ ] 增加 Weather Skill，先接入 Open-Meteo，实现 `weather.get_current` 和 `weather.get_forecast`。
+- [ ] 将 Gemini Live function declarations 改为从 `SkillRegistry` 动态生成，使 Omni 直连工具和 LLM Agent 共用同一套 ToolSpec。
+- [ ] 将 LLM Tool Call 进一步归一化为 `IntentRequest`，支持更严格的权限、追问和多步任务策略。
+- [ ] 增加 MCP adapter，将 MCP server tools 暴露为 AIR ToolSpec。
 - [ ] 完善真实的上下文截断（Truncation）逻辑，对齐大模型记忆与实际播放进度。
 
 ### Phase 4: 生产环境部署 (Production Readiness)

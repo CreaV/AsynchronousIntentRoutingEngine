@@ -26,6 +26,9 @@ class HomeAssistantClient:
     async def get_states(self) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._request_json, "GET", "/api/states")
 
+    async def get_state(self, entity_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._request_json, "GET", f"/api/states/{entity_id}")
+
     async def call_service(
         self,
         domain: str,
@@ -57,4 +60,3 @@ class HomeAssistantClient:
         with request.urlopen(req, timeout=10) as response:
             raw = response.read().decode("utf-8")
             return json.loads(raw) if raw else {}
-

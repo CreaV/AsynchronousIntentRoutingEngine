@@ -2,6 +2,7 @@
 from air_engine.edge.audio.alsa_io import (
     AlsaPcmInput,
     AlsaPcmOutput,
+    StreamingAlsaPcmOutput,
     generate_sine_wave,
     pcm_rms,
 )
@@ -17,6 +18,7 @@ from air_engine.edge.audio.vad import (
 __all__ = [
     "AlsaPcmInput",
     "AlsaPcmOutput",
+    "StreamingAlsaPcmOutput",
     "EnergyVadDetector",
     "JitterBuffer",
     "VadDetector",
