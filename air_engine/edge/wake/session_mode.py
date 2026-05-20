@@ -11,7 +11,7 @@ class ConversationMode(str, Enum):
 
 
 class WakeSession:
-    def __init__(self, idle_timeout_seconds: float = 12.0) -> None:
+    def __init__(self, idle_timeout_seconds: float | None = 12.0) -> None:
         self.mode = ConversationMode.SLEEPING
         self.idle_timeout_seconds = idle_timeout_seconds
         self._last_active_at = 0.0
@@ -26,11 +26,15 @@ class WakeSession:
     def expire_if_idle(self) -> None:
         if self.mode == ConversationMode.SLEEPING:
             return
+        if self.idle_timeout_seconds is None or self.idle_timeout_seconds <= 0:
+            return
         if time.monotonic() - self._last_active_at > self.idle_timeout_seconds:
-            self.mode = ConversationMode.SLEEPING
+            self.sleep()
+
+    def sleep(self) -> None:
+        self.mode = ConversationMode.SLEEPING
 
     @property
     def is_awake(self) -> bool:
         self.expire_if_idle()
         return self.mode != ConversationMode.SLEEPING
-

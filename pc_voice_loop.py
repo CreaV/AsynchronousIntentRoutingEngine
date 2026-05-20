@@ -3,15 +3,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import os
 import time
 from typing import Any
 
 from air_engine.edge.asr import FasterWhisperAsr, MockAsr
+from air_engine.edge.asr.base import AsrResult
 from air_engine.common.protocol import ServerEventType
 from air_engine.edge.audio.alsa_io import AlsaPcmInput, StreamingAlsaPcmOutput, pcm_rms
 from air_engine.edge.audio.vad import EnergyVadDetector, WebRtcVadDetector
 from air_engine.edge.runtime import AudioLoopConfig, EdgeAudioLoop, HomeDeviceRuntime
-from air_engine.edge.wake import ManualWakeWordDetector
+from air_engine.edge.wake import (
+    DisabledWakeWordDetector,
+    ManualWakeWordDetector,
+    OpenWakeWordDetector,
+    PorcupineWakeWordDetector,
+)
 
 
 class DevHomeDeviceRuntime(HomeDeviceRuntime):
@@ -76,6 +83,23 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
             await super().handle_vad_frame(is_speech)
             return
         self.vad.update(is_speech)
+
+    async def handle_asr_result(self, result: AsrResult) -> None:
+        print(
+            "[asr:meta] "
+            f"source={result.source} language={result.language} "
+            f"lang_prob={_format_float(result.language_probability)} "
+            f"confidence={_format_float(result.confidence)} "
+            f"duration={_format_float(result.duration_seconds)}"
+        )
+        if self._should_send_audio_to_cloud(result):
+            print("[asr:fallback] low-confidence edge ASR; sending original audio to cloud")
+
+    async def handle_wake_detected(self) -> None:
+        print(f"[wake] detected mode={self.wake_session.mode.value}")
+
+    async def handle_wake_sleep(self) -> None:
+        print("[wake] idle timeout; sleeping")
 
     async def handle_route_decision(self, text, intent, request) -> None:
         if not self.print_route:
@@ -157,9 +181,21 @@ class PrintingAsr:
         self.asr = asr
 
     async def transcribe(self, audio_chunks: list[bytes]) -> str:
-        text = await self.asr.transcribe(audio_chunks)
-        print(f"[asr:text] {text}")
-        return text
+        return (await self.transcribe_result(audio_chunks)).text
+
+    async def transcribe_result(self, audio_chunks: list[bytes]) -> AsrResult:
+        transcribe_result_fn = getattr(self.asr, "transcribe_result", None)
+        if callable(transcribe_result_fn):
+            result = await transcribe_result_fn(audio_chunks)
+        else:
+            result = AsrResult(text=await self.asr.transcribe(audio_chunks))
+        print(f"[asr:text] {result.text}")
+        return result
+
+
+class AlwaysWakeWordDetector:
+    def detect(self, pcm_frame: bytes, sample_rate: int) -> bool:
+        return True
 
 
 async def main() -> None:
@@ -182,6 +218,11 @@ async def main() -> None:
         asr=build_asr(args),
         vad_detector=build_vad(args),
         cloud_fallback_enabled=not args.no_cloud_fallback,
+        wake_idle_timeout_seconds=args.conversation_idle_seconds,
+        edge_sample_rate=args.sample_rate,
+        asr_cloud_fallback_enabled=args.asr_cloud_fallback,
+        asr_cloud_fallback_confidence=args.asr_cloud_fallback_confidence,
+        asr_cloud_fallback_min_chars=args.asr_cloud_fallback_min_chars,
         max_utterances=args.max_utterances,
         post_utterance_wait_seconds=args.post_utterance_wait_seconds,
         cloud_idle_seconds=args.cloud_idle_seconds,
@@ -191,7 +232,9 @@ async def main() -> None:
         print_route=not args.quiet_route,
         barge_in_enabled=args.barge_in,
     )
-    wake = ManualWakeWordDetector(armed=args.manual_wake)
+    wake = build_wake(args)
+    if args.wake_mode == "always":
+        runtime.wake_session.wake(chitchat=args.conversation_mode == "continuous")
     loop = EdgeAudioLoop(
         runtime,
         wake_word_detector=wake,
@@ -203,9 +246,14 @@ async def main() -> None:
         ),
     )
 
-    print(f"input={args.input_device} vad={args.vad} asr={args.asr}")
-    if args.manual_wake:
+    print(
+        f"input={args.input_device} vad={args.vad} asr={args.asr} "
+        f"wake={args.wake_mode} conversation={args.conversation_mode}"
+    )
+    if args.wake_mode == "manual" and args.manual_wake:
         print("manual wake armed; speak after this line")
+    elif args.wake_mode == "always":
+        print("always-awake mode; speak after this line")
 
     await runtime.gateway.start_receiving(runtime.handle_server_event)
     loop_task = asyncio.create_task(loop.run(mic.frames()))
@@ -262,6 +310,33 @@ def build_asr(args: argparse.Namespace):
     return asr
 
 
+def build_wake(args: argparse.Namespace):
+    if args.wake_mode == "disabled":
+        return DisabledWakeWordDetector()
+    if args.wake_mode == "always":
+        return AlwaysWakeWordDetector()
+    if args.wake_mode == "manual":
+        return ManualWakeWordDetector(armed=args.manual_wake)
+    if args.wake_mode == "openwakeword":
+        if not args.openwakeword_model:
+            raise SystemExit("--openwakeword-model is required when --wake-mode openwakeword")
+        return OpenWakeWordDetector(
+            wakeword_models=args.openwakeword_model,
+            threshold=args.openwakeword_threshold,
+            inference_framework=args.openwakeword_framework,
+        )
+    if args.wake_mode == "porcupine":
+        access_key = args.porcupine_access_key or os.getenv("PORCUPINE_ACCESS_KEY")
+        if not access_key:
+            raise SystemExit("--porcupine-access-key or PORCUPINE_ACCESS_KEY is required")
+        return PorcupineWakeWordDetector(
+            access_key=access_key,
+            keyword_paths=args.porcupine_keyword_path or None,
+            keywords=args.porcupine_keyword or None,
+        )
+    raise SystemExit(f"Unsupported wake mode: {args.wake_mode}")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the edge voice loop on this PC.")
     parser.add_argument("--input-device", default="plughw:CARD=USB,DEV=0")
@@ -271,12 +346,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frame-ms", type=int, default=20)
     parser.add_argument("--end-silence-ms", type=int, default=700)
     parser.add_argument("--max-utterance-ms", type=int, default=12_000)
+    parser.add_argument("--conversation-mode", choices=["single", "continuous"], default="single")
+    parser.add_argument("--conversation-idle-seconds", type=float, default=45.0)
+    parser.add_argument(
+        "--wake-mode",
+        choices=["manual", "always", "disabled", "openwakeword", "porcupine"],
+        default="manual",
+    )
     parser.add_argument("--manual-wake", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--max-utterances", type=int, default=1)
+    parser.add_argument("--max-utterances", type=int, default=None)
     parser.add_argument("--post-utterance-wait-seconds", type=float, default=0.5)
     parser.add_argument("--cloud-idle-seconds", type=float, default=1.5)
     parser.add_argument("--cloud-reply-timeout-seconds", type=float, default=45.0)
-    parser.add_argument("--max-seconds", type=float, default=60.0)
+    parser.add_argument("--max-seconds", type=float, default=None)
     parser.add_argument("--gateway-url", default="ws://127.0.0.1:8000/ws")
     parser.add_argument("--no-cloud-fallback", action="store_true")
     parser.add_argument("--play-cloud-audio", action=argparse.BooleanOptionalAction, default=True)
@@ -291,13 +373,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vad-debug-every", type=int, default=25)
 
     parser.add_argument("--asr", choices=["mock", "faster-whisper"], default="mock")
+    parser.add_argument("--asr-cloud-fallback", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--asr-cloud-fallback-confidence", type=float, default=0.45)
+    parser.add_argument("--asr-cloud-fallback-min-chars", type=int, default=1)
     parser.add_argument("--print-asr", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--mock-text", default="打开客厅灯")
     parser.add_argument("--whisper-model", default="tiny")
     parser.add_argument("--whisper-device", default="cpu")
     parser.add_argument("--whisper-compute-type", default="int8")
     parser.add_argument("--language", default="zh")
-    return parser.parse_args()
+    parser.add_argument("--openwakeword-model", action="append", default=[])
+    parser.add_argument("--openwakeword-threshold", type=float, default=0.5)
+    parser.add_argument("--openwakeword-framework", default="onnx")
+    parser.add_argument("--porcupine-access-key", default=None)
+    parser.add_argument("--porcupine-keyword-path", action="append", default=[])
+    parser.add_argument("--porcupine-keyword", action="append", default=[])
+    args = parser.parse_args()
+
+    if not args.manual_wake and args.wake_mode == "manual":
+        args.wake_mode = "disabled"
+    if args.conversation_mode == "single" and args.max_utterances is None:
+        args.max_utterances = 1
+    return args
+
+
+def _format_float(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.2f}"
 
 
 if __name__ == "__main__":

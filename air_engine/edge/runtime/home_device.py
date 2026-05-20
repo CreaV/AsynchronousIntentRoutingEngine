@@ -6,7 +6,7 @@ from typing import Any
 from air_engine.common.intents import IntentResult
 from air_engine.common.protocol import ServerEventType
 from air_engine.common.routing import IntentRequest, intent_result_to_request
-from air_engine.edge.asr.base import EdgeAsr
+from air_engine.edge.asr.base import AsrResult, EdgeAsr, transcribe_result
 from air_engine.edge.asr.mock_asr import MockAsr
 from air_engine.edge.audio.jitter_buffer import JitterBuffer
 from air_engine.edge.audio.vad import (
@@ -33,6 +33,11 @@ class HomeDeviceRuntime:
         home_assistant: LocalHomeAssistantClient | None = None,
         vad_detector: VadDetector | None = None,
         cloud_fallback_enabled: bool = True,
+        wake_idle_timeout_seconds: float | None = 12.0,
+        edge_sample_rate: int = 16000,
+        asr_cloud_fallback_enabled: bool = False,
+        asr_cloud_fallback_confidence: float = 0.45,
+        asr_cloud_fallback_min_chars: int = 1,
     ) -> None:
         self.gateway = GatewayClient(gateway_url)
         self.vad = VadStateMachine()
@@ -43,8 +48,12 @@ class HomeDeviceRuntime:
         self.home_assistant = home_assistant or LocalHomeAssistantClient.from_env()
         self.local_router = LocalIntentRouter(self.home_assistant)
         self.intent_classifier = FastIntentClassifier()
-        self.wake_session = WakeSession()
+        self.wake_session = WakeSession(idle_timeout_seconds=wake_idle_timeout_seconds)
         self.cloud_fallback_enabled = cloud_fallback_enabled
+        self.edge_sample_rate = edge_sample_rate
+        self.asr_cloud_fallback_enabled = asr_cloud_fallback_enabled
+        self.asr_cloud_fallback_confidence = asr_cloud_fallback_confidence
+        self.asr_cloud_fallback_min_chars = asr_cloud_fallback_min_chars
         self._is_playing_remote_audio = False
 
     async def run(self) -> None:
@@ -54,7 +63,15 @@ class HomeDeviceRuntime:
         if not self.wake_session.is_awake:
             return
 
-        text = await self.asr.transcribe(audio_chunks)
+        asr_result = await transcribe_result(self.asr, audio_chunks)
+        await self.handle_asr_result(asr_result)
+        text = asr_result.text
+
+        if self._should_send_audio_to_cloud(asr_result):
+            await self.gateway.send_audio_for_cloud_fallback(audio_chunks, sample_rate=self.edge_sample_rate)
+            self.wake_session.touch()
+            return
+
         intent = self.intent_classifier.classify(text)
         request = intent_result_to_request(intent)
         await self.handle_route_decision(text, intent, request)
@@ -84,6 +101,15 @@ class HomeDeviceRuntime:
     ) -> None:
         pass
 
+    async def handle_asr_result(self, result: AsrResult) -> None:
+        pass
+
+    async def handle_wake_detected(self) -> None:
+        pass
+
+    async def handle_wake_sleep(self) -> None:
+        pass
+
     async def handle_vad_frame(self, is_speech: bool) -> None:
         state = self.vad.update(is_speech)
         if state == VadState.SPEAKING and self._is_playing_remote_audio:
@@ -107,13 +133,29 @@ class HomeDeviceRuntime:
         event_type = event.get("type")
 
         if event_type == ServerEventType.RESPONSE_CREATED:
+            self.wake_session.touch()
             self._is_playing_remote_audio = True
             return
 
         if event_type == ServerEventType.RESPONSE_AUDIO_DELTA:
+            self.wake_session.touch()
             audio = event.get("audio")
             if not isinstance(audio, str):
                 return
 
             await self.jitter_buffer.push(base64.b64decode(audio))
             self._is_playing_remote_audio = True
+            return
+
+        if event_type == ServerEventType.RESPONSE_TEXT_DELTA:
+            self.wake_session.touch()
+
+    def _should_send_audio_to_cloud(self, result: AsrResult) -> bool:
+        if not self.cloud_fallback_enabled or not self.asr_cloud_fallback_enabled:
+            return False
+        text = result.text.strip()
+        if len(text) < self.asr_cloud_fallback_min_chars:
+            return True
+        if result.confidence is None:
+            return False
+        return result.confidence < self.asr_cloud_fallback_confidence

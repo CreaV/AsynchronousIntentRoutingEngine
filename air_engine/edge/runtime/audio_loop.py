@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from air_engine.edge.audio.vad import VadState
 from air_engine.edge.runtime.home_device import HomeDeviceRuntime
 from air_engine.edge.wake.detector import DisabledWakeWordDetector, WakeWordDetector
+from air_engine.edge.wake.session_mode import ConversationMode
 
 
 @dataclass(slots=True)
@@ -67,9 +68,15 @@ class EdgeAudioLoop:
             await self.process_frame(frame)
 
     async def process_frame(self, pcm_frame: bytes) -> None:
-        if not self.runtime.wake_session.is_awake:
+        was_awake = self.runtime.wake_session.mode != ConversationMode.SLEEPING
+        is_awake = self.runtime.wake_session.is_awake
+        if was_awake and not is_awake:
+            await self.runtime.handle_wake_sleep()
+
+        if not is_awake:
             if self.wake_word_detector.detect(pcm_frame, self.config.sample_rate):
                 self.runtime.wake_session.wake()
+                await self.runtime.handle_wake_detected()
             return
 
         state = await self.runtime.handle_audio_frame(pcm_frame, self.config.sample_rate)

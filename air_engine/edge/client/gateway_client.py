@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -67,6 +68,26 @@ class GatewayClient:
                 "text": text,
             }
         )
+
+    async def send_audio_for_cloud_fallback(
+        self,
+        audio_chunks: list[bytes],
+        sample_rate: int = 16000,
+    ) -> None:
+        await self.send_session_update(
+            {
+                "input_mode": "edge_audio_fallback",
+                "sample_rate": sample_rate,
+            }
+        )
+        for chunk in audio_chunks:
+            await self._send(
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(chunk).decode("utf-8"),
+                }
+            )
+        await self._send({"type": "input_audio_buffer.commit"})
 
     async def send_interrupt(self) -> None:
         await self._send({"type": "client.interrupt"})

@@ -1,15 +1,16 @@
 # Asynchronous Intent Routing Engine
 
-面向家庭环境的异步意图路由引擎。系统采用“端侧快速落域 + 云端实时语音 + LLM Agent + Skills/MCP 工具层”的混合架构：端侧负责唤醒、ASR、轻量 NLU、Home Assistant 本地控制、播放和打断；云端负责实时语音模型、复杂规划、多轮推理、技能扩展和跨服务工具调用。
+面向家庭环境的异步意图路由引擎。系统主链路采用“端侧快速落域 + 端云 ASR 协调 + 文本 LLM Agent + Skills/MCP 工具层 + 端侧 TTS”的分层架构：端侧负责唤醒、VAD、快速 ASR、轻量 NLU、Home Assistant 本地控制、端侧 TTS 播放和打断；云端负责高质量 ASR、复杂规划、多轮推理、技能扩展和跨服务工具调用。Omni / Gemini Live 保留为实验性可选后端，不再作为主架构依赖。
 
 ## 新架构目标
 
 1. **迁移到家庭环境**：以 Home Assistant 作为家庭设备、实体状态和服务调用的统一控制面。
 2. **端侧优先响应**：灯光、空调、窗帘等明确家庭控制命令在端侧完成 ASR/NLU 后直接调用 Home Assistant，避免每次都上云。
-3. **Omni 负责实时语音体验**：Gemini Live / Omni 模型负责低延迟语音输入输出、barge-in、闲聊和最终播报，不承担所有复杂规划。
-4. **LLM Agent 负责复杂任务**：模糊、多步、需要查状态或需要追问的任务进入 LLM-driven agent loop。
-5. **Skills/MCP 负责能力扩展**：Home Assistant、MQTT、系统动作、外部 API 和未来 MCP server 统一抽象为 Tool/Skill，由 AIR 执行和审计。
-6. **协议和实现解耦**：公共协议和意图结果放在 `common`，云端和端侧通过事件协议交互。
+3. **端云 ASR 协调**：网络差、短命令和高置信结果走端侧 ASR；网络好、长句、低置信和复杂语义走云端 ASR。
+4. **文本 LLM Agent 负责复杂任务**：LLM 不直接处理音频，专注文本理解、规划、工具调用、追问和最终文本生成。
+5. **端侧 TTS 负责确定性播报**：Agent final text 回到端侧 TTS 播报，避免 Omni 对播报内容二次改写。
+6. **Skills/MCP 负责能力扩展**：Home Assistant、MQTT、系统动作、外部 API 和未来 MCP server 统一抽象为 Tool/Skill，由 AIR 执行和审计。
+7. **协议和实现解耦**：公共协议和意图结果放在 `common`，云端和端侧通过事件协议交互。
 
 ## 总体架构蓝图
 
@@ -27,16 +28,18 @@ graph TD
         Mic(麦克风采集 <br/> 16kHz/24kHz) --> Wake[唤醒词 / 会话模式]
         Wake --> VAD[VAD 状态机 <br/> 端点检测]
         VAD --> ASR[端侧 ASR]
-        ASR --> NLU[端侧 Fast NLU <br/> 意图分类 / 槽位抽取]
+        ASR --> AsrRoute[ASR Route <br/> 置信度 / 网络 / 任务类型]
+        AsrRoute --> |高置信短命令| NLU[端侧 Fast NLU <br/> 意图分类 / 槽位抽取]
+        AsrRoute --> |低置信 / 长句 / 复杂语义| Encoder[编解码 <br/> Opus/PCM 音频提交]
         NLU --> |高置信家庭控制| LocalHA[本地 Home Assistant 调用]
-        NLU --> |低置信 / 闲聊 / 复杂任务| Encoder[编解码 <br/> Opus/PCM 或文本提交]
+        NLU --> |文本云端兜底| TextSubmit[文本提交]
         
-        Jitter[Jitter Buffer <br/> 平滑网络抖动] --> Decoder[音频解码]
-        Decoder --> Speaker(本地播放器)
+        EdgeTTS[端侧 TTS <br/> final text -> audio] --> Jitter[Jitter Buffer <br/> 平滑播放]
+        Jitter --> Speaker(本地播放器)
         
         VAD -.-> |"打断判定 (播放时说话)"| BargeIn[清空 Jitter Buffer <br/> 发送 client.interrupt]
     end
-    class Mic,Wake,VAD,ASR,NLU,LocalHA,Encoder,Jitter,Decoder,Speaker,BargeIn edgeNode
+    class Mic,Wake,VAD,ASR,AsrRoute,NLU,LocalHA,Encoder,TextSubmit,EdgeTTS,Jitter,Speaker,BargeIn edgeNode
 
     subgraph "2. Cloud Gateway (云端网关)"
         direction LR
@@ -50,6 +53,7 @@ graph TD
         ConnMgr[Connection Manager]
         AsyncQueue[(双向 Async Queue <br/> 接收/发送解耦)]
         Context[动态上下文注入 <br/> System Prompt, 家庭状态等]
+        CloudASR[Cloud ASR <br/> audio -> text]
         RoutePolicy[Route Policy <br/> fast / agent / chat]
         FastLoop[Fast Control Loop <br/> 确定性低延迟控制]
         AgentLoop[LLM Agent Loop <br/> plan / tool / observe / final]
@@ -57,20 +61,22 @@ graph TD
         
         ConnMgr <--> AsyncQueue
         AsyncQueue --> Context
+        Context --> CloudASR
+        CloudASR --> RoutePolicy
         Context --> RoutePolicy
         RoutePolicy --> FastLoop
         RoutePolicy --> AgentLoop
         FastLoop --> SkillRegistry
         AgentLoop --> SkillRegistry
     end
-    class ConnMgr,AsyncQueue,Context,RoutePolicy,FastLoop,AgentLoop,SkillRegistry engine
+    class ConnMgr,AsyncQueue,Context,CloudASR,RoutePolicy,FastLoop,AgentLoop,SkillRegistry engine
 
     subgraph "4. Cloud Cognitive Backend (云端认知后端)"
-        Omni((Realtime Voice Backend <br/> Gemini Live / Omni))
+        CloudAsrModel((Cloud ASR Backend <br/> Gemini STT / Whisper / Paraformer))
         Planner((Planner LLM Backend <br/> Gemini / OpenAI / Qwen / Ollama))
-        Cascaded((Cascaded Voice Backend <br/> ASR + LLM + TTS))
+        Omni((Optional Omni Backend <br/> Gemini Live / Realtime Voice))
     end
-    class Omni,Planner,Cascaded model
+    class CloudAsrModel,Planner,Omni model
 
     HA((Home Assistant <br/> 状态查询 / 服务调用))
     MCP((MCP Servers <br/> Files / Web / Calendar / Custom))
@@ -79,22 +85,22 @@ graph TD
     class HA external
 
     %% 跨层数据流转
-    Encoder -- "input_audio_buffer.append / input_text_buffer.commit" --> WS
+    Encoder -- "input_audio_buffer.append" --> WS
+    TextSubmit -- "input_text_buffer.commit" --> WS
     LocalHA -- "本地服务调用" --> HA
     BargeIn -- "client.interrupt \n 强制中断信号" --> WS
-    WS -- "response.audio.delta \n 下行音频流" --> Jitter
-    WS -- "response.text.delta \n 下行字幕流" --> Speaker
+    WS -- "response.text.delta / response.final_text \n 下行最终文本" --> EdgeTTS
     
     LB <--> ConnMgr
     
-    RoutePolicy -- "闲聊 / 实时语音" --> Omni
-    RoutePolicy -- "复杂规划" --> Planner
-    Omni -- "流式返回 Audio / Text / Tool" --> AsyncQueue
+    CloudASR -- "音频转文本" --> CloudAsrModel
+    RoutePolicy -- "闲聊 / 复杂规划" --> Planner
     Planner -- "plan / tool choice / final text" --> AgentLoop
-    AgentLoop -- "final text" --> Omni
+    AgentLoop -- "final text" --> AsyncQueue
+    Omni -.-> |"可选实验链路：audio/text -> audio/text/tool"| AsyncQueue
     
     %% 打断与工具调用控制流
-    AsyncQueue -.-> |"截断指令 (打断模型)"| Omni
+    AsyncQueue -.-> |"截断指令 (打断可选实时模型)"| Omni
     SkillRegistry <--> |"控制家庭设备"| HA
     SkillRegistry <--> |"MCP 工具"| MCP
     SkillRegistry <--> |"执行第三方服务"| API
@@ -119,7 +125,7 @@ graph TD
 - `engine`：会话生命周期、双向队列、中断、上下文注入和工具调用编排。
 - `agent`：云端任务编排层。当前实现的是确定性 `FastHomeControlLoop` 雏形，后续会扩展为 LLM-driven agent loop。
 - `skills`：技能注册表和工具执行层，当前提供 `ToolSpec`、`SkillRegistry`、`ToolExecutor` 和 Home Assistant skill adapter；后续接 MQTT、System、外部 API 和 MCP。
-- `models`：云端认知后端适配层。当前支持 `MockStreamingBackend`、级联式 `ASR -> LLM -> TTS` 骨架和 Gemini Live 原生音频后端骨架。
+- `models`：云端认知后端适配层。当前支持 `MockStreamingBackend`、级联式骨架和 Gemini Live 可选实验后端；后续会拆出 `CloudAsrBackend` 与文本 Agent 后端。
 - `home_assistant`：Home Assistant REST/WebSocket API 客户端和工具路由。
 
 ### `air_engine/edge`
@@ -127,13 +133,13 @@ graph TD
 端侧能力，面向家庭音箱、树莓派、N100 主机或其他本地设备：
 - `audio`：VAD、Jitter Buffer、编解码、录音和播放。
 - `wake`：唤醒词后的会话状态，区分睡眠、命令和闲聊模式。
-- `asr`：端侧 ASR 适配层，当前提供 `MockAsr`，后续可接入 faster-whisper、Sherpa-ONNX、Paraformer 等。
+- `asr`：端侧 ASR 适配层，当前提供 `MockAsr` 和 `FasterWhisperAsr`，后续可接入 Sherpa-ONNX、Paraformer 等。
 - `nlu`：端侧快速意图分类和槽位抽取，用于明确家庭控制。
 - `home_assistant`：端侧本地 Home Assistant 客户端，低延迟执行服务调用。
 - `mqtt`：端侧 MQTT 客户端，用于本地局域网设备、DIY 控制器和非 Home Assistant 自动化。
 - `system`：端侧系统动作客户端，只允许执行显式白名单里的固定命令，用于本地脚本、桌面自动化和设备命令。
 - `router`：端侧本地意图路由，当前支持 Home Assistant、MQTT 和系统白名单动作，后续扩展更多控制域。
-- `tts`：端侧 TTS 适配层，当前提供控制台 Mock。
+- `tts`：端侧 TTS 适配层，当前提供控制台 Mock，后续接 Piper、Sherpa-ONNX TTS 或本地中文 TTS。
 - `client`：连接云端网关的 WebSocket 客户端。
 - `runtime`：端侧运行时，编排唤醒、ASR、NLU、本地执行、云端兜底、播放、打断、网络连接和重连。
 
@@ -197,40 +203,55 @@ export AIR_SYSTEM_ACTIONS='{
 IntentRequest(domain=system, action=run, arguments={name, arguments})
 ```
 
-## 云端模型后端策略
+## 主链路模型策略
 
-云端模型层不绑定单一模型形态。AIR 协议层统一处理音频、文本、工具调用和打断；模型后端可以替换为两类实现：
-
-```text
-StreamingCognitiveBackend
-  ├── GeminiLiveBackend       # 原生多模态音频：audio/text -> Gemini Live -> audio/text/tool
-  └── CascadedVoiceBackend    # 级联链路：ASR -> LLM -> TTS
-```
-
-近期重点实现 Gemini Live API 链路，因为它和 AIR 的实时音频、barge-in、工具调用目标最匹配。Google 官方 Live API 文档说明其输入支持 16kHz little-endian PCM，输出为 24kHz little-endian PCM，并通过有状态 WebSocket 工作；也支持 barge-in、tool use、transcription、proactive audio 和 affective dialog。
-
-同时保留 `ASR -> LLM -> TTS` 后端，因为它更容易调试和替换：
+AIR 主链路采用可解释、可调试的级联形态，不依赖单一 Omni 模型完成所有事情：
 
 ```text
-Cloud ASR     faster-whisper / sherpa-onnx / cloud STT
-Cloud LLM     Gemini / OpenAI / Qwen / Ollama
-Cloud TTS     Piper / Edge TTS / CosyVoice / cloud TTS
+Edge Wake / VAD
+-> Edge ASR
+-> ASR Route
+   ├── 高置信短命令：Fast NLU / Local Router
+   ├── 高置信复杂文本：Cloud Text Agent
+   └── 低置信或长音频：Cloud ASR -> Cloud Text Agent
+-> LLM Agent / Skills
+-> final text
+-> Edge TTS
 ```
 
-后端通过环境变量选择：
+这样拆分后，每一层职责更清晰：
+
+- **Edge ASR**：网络差也可用，短命令低延迟落域，优先保护隐私。
+- **Cloud ASR**：网络良好时处理长句、低置信、中英文混说和复杂表达。
+- **Text LLM Agent**：只处理文本、规划、工具调用、追问和 final text。
+- **Edge TTS**：严格播报 final text，不让语音模型二次改写工具执行结果。
+- **Omni / Gemini Live**：保留为实验链路，用于验证实时多模态能力，不作为主路径依赖。
+
+后端抽象按职责拆分：
+
+```text
+Edge ASR       faster-whisper / Sherpa-ONNX / Paraformer
+Cloud ASR      Gemini STT / Whisper API / Paraformer / provider STT
+Planner LLM    Gemini / OpenAI / Qwen / Ollama
+Edge TTS       Piper / Sherpa-ONNX TTS / Edge TTS / CosyVoice local
+Optional Omni  Gemini Live / Realtime Voice
+```
+
+当前仍保留已有 `StreamingCognitiveBackend` 适配层用于兼容 mock、Gemini Live 和 cascaded 骨架；后续主线会把它拆成更明确的 `CloudAsrBackend`、`TextAgentBackend` 和 `EdgeTtsBackend`。
+
+环境变量方向：
 
 ```bash
-export AIR_CLOUD_BACKEND="mock"          # 默认，本地协议验证
-export AIR_CLOUD_BACKEND="cascaded"      # ASR -> LLM -> TTS 骨架
-export AIR_CLOUD_BACKEND="gemini_live"   # Gemini Live 原生音频
+export AIR_CLOUD_BACKEND="cascaded"      # 主链路：Cloud ASR + Text Agent
+export AIR_CLOUD_BACKEND="gemini_live"   # 可选实验：Omni 原生音频
+export AIR_EDGE_TTS_BACKEND="piper"      # 端侧播报后端，后续接入
+export AIR_CLOUD_ASR_BACKEND="gemini"    # 云端 ASR 后端，后续接入
 ```
 
-Gemini Live 后端配置：
+LLM Agent 配置：
 
 ```bash
 export GEMINI_API_KEY="<api-key>"
-export GEMINI_LIVE_MODEL="gemini-live-2.5-flash-preview-native-audio"
-export GEMINI_LIVE_RESPONSE_MODALITY="AUDIO"
 export AIR_SYSTEM_PROMPT="你是 AIR 家庭助手。家庭控制必须优先使用工具。"
 export AIR_CLOUD_TOOL_GATE="1"
 export AIR_LLM_AGENT_ENABLED="1"
@@ -239,7 +260,15 @@ export GEMINI_PLANNER_MODEL="gemini-3.1-flash-lite"
 export GEMINI_PLANNER_TEMPERATURE="0.1"
 ```
 
-`AIR_CLOUD_TOOL_GATE` 默认开启。它当前启用的是第一版 **确定性 FastHomeControlLoop**，不是完整 LLM agent：云端收到明确家庭控制文本时，先用 Fast NLU 判断目标技能，再按 `search_entities -> call_service` 的步骤调用 Home Assistant 工具，最后把工具结果交给 Gemini Live 生成自然语言/语音回复。这样控制路径不依赖大模型是否稳定选择 function call。
+可选 Gemini Live 实验链路配置：
+
+```bash
+export AIR_CLOUD_BACKEND="gemini_live"
+export GEMINI_LIVE_MODEL="gemini-live-2.5-flash-preview-native-audio"
+export GEMINI_LIVE_RESPONSE_MODALITY="AUDIO"
+```
+
+`AIR_CLOUD_TOOL_GATE` 默认开启。它当前启用的是第一版 **确定性 FastHomeControlLoop**，不是完整 LLM agent：云端收到明确家庭控制文本时，先用 Fast NLU 判断目标技能，再按 `search_entities -> call_service` 的步骤调用 Home Assistant 工具，最后生成 final text。主链路下 final text 应回到端侧 TTS 播报，而不是交给 Omni 重新生成语音内容。
 
 复杂、模糊、多步、需要查多个状态或需要追问的任务会进入 **LLM-driven AgentLoop**。当前已加入 `LLMAgentLoop`、`Planner` 接口和 `GeminiPlanner` adapter；设置 `AIR_LLM_AGENT_ENABLED=1` 且 `AIR_PLANNER_BACKEND=gemini` 后，未命中 fast path 的文本会由 `gemini-3.1-flash-lite` 规划下一步 tool/final action。
 
@@ -254,10 +283,10 @@ user text
 -> repeat max_steps
 -> final answer
 -> voice.output_text log
--> Gemini Live / TTS 严格播报
+-> Edge TTS 严格播报
 ```
 
-因此 Omni 模型不承担全部 agent 能力。Omni 负责实时语音、打断和最终播报；Planner LLM 负责复杂规划；AIR 的 Skill/Tool 层负责权限、参数校验、执行和审计。对于已经由 Agent 得到的最终文本，服务端会记录 `voice.output_text`，并把文本包装成严格朗读指令交给 Gemini Live，尽量保证日志里的结果和实际语音播报一致。
+因此 Omni 模型不承担主链路能力。Planner LLM 负责复杂规划；AIR 的 Skill/Tool 层负责权限、参数校验、执行和审计；端侧 TTS 负责把已确定的 final text 播报出来。服务端会记录 `voice.output_text`，用于对齐日志、播报文本和后续调试。
 
 ## 云端路由与 Agent 策略
 
@@ -276,8 +305,8 @@ RoutePolicy
   │   └── 适合：模糊、多步、条件判断、需要追问
   │
   └── Chat / Voice
-      ├── Gemini Live / Omni
-      └── 适合：闲聊、解释、最终语音回复
+      ├── Text LLM Agent -> Edge TTS
+      └── 适合：闲聊、解释、最终文本回复和端侧播报
 ```
 
 当前已实现的是 `FastHomeControlLoop` 雏形。它没有本地 LLM，依靠规则/NLU/工具结果推进步骤，可展示和审计；它不会替代未来的 LLM agent。
@@ -355,6 +384,18 @@ voice.output_text route=llm_agent text=...
 
 唤醒词只在 `sleeping` 状态持续运行。唤醒后进入 `command` 或 `chitchat`，再启用 VAD 端点检测、端侧 ASR 和意图路由。
 
+开发 PC 入口已暴露 `--wake-mode`：
+
+```bash
+--wake-mode manual       # 默认，启动后手动 arm 一次，适合开发测试
+--wake-mode always       # 跳过唤醒，启动后直接进入会话窗口
+--wake-mode disabled     # 不启用唤醒，除非外部逻辑唤醒
+--wake-mode openwakeword # 使用 openWakeWord 模型文件
+--wake-mode porcupine    # 使用 Porcupine AccessKey 和关键词
+```
+
+长时间对话通过 `--conversation-mode continuous` 开启。唤醒后会话会保持到 `--conversation-idle-seconds` 超时；云端回复文本/音频到达时会刷新会话活跃时间，避免模型播报过程中自动睡眠。
+
 端侧音频循环由 `EdgeAudioLoop` 编排：
 
 ```text
@@ -387,6 +428,28 @@ asr = FasterWhisperAsr(
 ```
 
 如果目标设备是树莓派或更弱的 ARM 设备，后续优先评估 Sherpa-ONNX，让 VAD、KWS 和 ASR 尽量统一在同一套端侧推理栈里。
+
+当前已加入第一版端云 ASR 协调。端侧 ASR 不再只是返回字符串，而是返回 `AsrResult`：
+
+```text
+text / language / language_probability / confidence / duration_seconds / source
+```
+
+路由策略：
+
+```text
+高置信端侧 ASR
+-> Fast NLU / Local Router
+-> 必要时以文本进入云端 Agent
+
+低置信端侧 ASR 或空文本
+-> 不把可疑文本交给 NLU
+-> 上传原始 utterance PCM 到 Cloud ASR
+-> Cloud ASR 输出文本后进入 RoutePolicy / AgentLoop
+-> final text 回到端侧 TTS 播报
+```
+
+这样可以保留短家控命令的低延迟端侧路径，同时给中英文混说、长句、噪声或端侧 ASR 不确定场景提供云端兜底。当前置信度来自 faster-whisper segment metadata 的启发式估计，适合路由决策，不应当当作严格概率解释。
 
 ## 核心机制：全双工与自然打断 (Barge-in)
 
@@ -506,6 +569,36 @@ python pc_voice_loop.py \
   --max-utterances 1
 ```
 
+连续对话模式适合调试“唤醒一次，连续追问”。开发 PC 上可以先用 `always` 跳过真实唤醒词，只验证 VAD、ASR、路由和云端播报：
+
+```bash
+python pc_voice_loop.py \
+  --input-device plughw:CARD=USB,DEV=0 \
+  --output-device default \
+  --output-sample-rate 24000 \
+  --wake-mode always \
+  --conversation-mode continuous \
+  --conversation-idle-seconds 60 \
+  --asr faster-whisper \
+  --whisper-model tiny \
+  --whisper-compute-type int8 \
+  --language zh \
+  --vad webrtc
+```
+
+如果要测试“手动唤醒一次后进入长对话窗口”，使用：
+
+```bash
+python pc_voice_loop.py \
+  --input-device plughw:CARD=USB,DEV=0 \
+  --output-device default \
+  --wake-mode manual \
+  --conversation-mode continuous \
+  --conversation-idle-seconds 60 \
+  --asr faster-whisper \
+  --vad webrtc
+```
+
 接入 `faster-whisper` 后可做真实短句识别：
 
 ```bash
@@ -524,10 +617,27 @@ python pc_voice_loop.py \
 
 ```text
 [asr:text] 端侧 ASR 识别文本
+[asr:meta] source=... language=... confidence=...
+[asr:fallback] low-confidence edge ASR; sending original audio to cloud
 [route] intent=... target=local|cloud|reject domain=... action=...
 [cloud:tool] ...
 [cloud:audio] first chunk
 ```
+
+开启端云 ASR fallback：
+
+```bash
+python pc_voice_loop.py \
+  --input-device plughw:CARD=USB,DEV=0 \
+  --output-device default \
+  --asr faster-whisper \
+  --language zh \
+  --vad webrtc \
+  --asr-cloud-fallback \
+  --asr-cloud-fallback-confidence 0.45
+```
+
+如果端侧 ASR 文本为空，或 `confidence < 0.45`，脚本会把当前 utterance 的原始 16kHz PCM 音频上传给云端处理。阈值可以按实际麦克风、噪声和模型大小调高或调低。
 
 连接云端 Gemini Live 后端时，`pc_voice_loop.py` 会打印云端文本/工具事件，并把 `response.audio.delta` 按 Gemini Live 的 24kHz PCM 输出到本机播放器。开发 PC 上建议输入用 USB 麦克风的 `plughw`，输出用 `default`，让 PipeWire/ALSA 处理录放并发：
 
@@ -678,6 +788,18 @@ python main.py
 
 本项目采用敏捷迭代的方式进行开发，分为以下几个关键阶段：
 
+### 主链路重构计划：端云 ASR + 文本 Agent + 端侧 TTS
+
+下一阶段优先把主路径从 Omni-first 调整为 cascaded-first：
+
+1. **统一 ASR 路由输入**：完善 `AsrResult`，纳入文本、语言、置信度、音频时长、来源和网络状态；RoutePolicy 根据 metadata 决定端侧文本路由或云端音频重识别。
+2. **抽象 Cloud ASR Backend**：新增 `CloudAsrBackend` 接口，第一版可接 Gemini/Whisper 云端 ASR，输入 utterance PCM，输出 `AsrResult`。
+3. **调整云端会话流**：`input_audio_buffer.commit` 不再默认进入 Omni 回答，而是先走 Cloud ASR，再进入现有 `RoutePolicy -> FastHomeControlLoop / LLMAgentLoop`。
+4. **抽象 Edge TTS Backend**：新增端侧 `EdgeTts` 真实后端，优先评估 Piper 或 Sherpa-ONNX TTS；云端只返回 final text。
+5. **修改 PC 语音循环**：支持 `final text -> edge tts -> output device`，保留 `--play-cloud-audio` 作为 Gemini Live 实验模式。
+6. **保留 Omni 可选链路**：Gemini Live 继续用于对照测试实时语音、多模态和工具调用，但不再要求主链路依赖它。
+7. **回归测试矩阵**：覆盖短家控、高置信端侧 ASR、低置信云端 ASR fallback、闲聊、多轮追问、打断和长时间对话。
+
 ### Phase 1: 基础网关与协议验证 (当前阶段)
 - [x] 搭建基于 FastAPI 和 WebSockets 的核心网关。
 - [x] 设计并实现基于异步双向队列 (Async Queue) 的全双工通信架构。
@@ -709,10 +831,15 @@ python main.py
 ### Phase 3: 认知流与大模型集成 (Cognitive Engine & Cloud Backends)
 - [x] 拆分模型适配层和认知会话层。
 - [x] 将云端模型层抽象为 `StreamingCognitiveBackend`，支持 mock、Gemini Live 和 ASR+LLM+TTS 两种真实形态。
-- [x] 增加 Gemini Live API 后端骨架，作为当前优先多模态实时链路。
-- [x] 增加 `CascadedVoiceBackend` 骨架，保留 ASR+LLM+TTS 可替换路径。
+- [x] 增加 Gemini Live API 后端骨架，作为可选多模态实时实验链路。
+- [x] 增加 `CascadedVoiceBackend` 骨架，作为主链路重构基础。
 - [x] 联调 Gemini Live API 的真实文本输入与音频输出。
-- [ ] 联调 Gemini Live API 的真实音频输入、转写和工具调用。
+- [ ] 抽象 `CloudAsrBackend`，将云端音频输入先转成 `AsrResult`，再进入文本 RoutePolicy / AgentLoop。
+- [ ] 将 `input_audio_buffer.commit` 主路径改为 `Cloud ASR -> Text Agent -> final text`，而非默认 Omni 直接回答。
+- [ ] 抽象真实端侧 `EdgeTtsBackend`，接入 Piper 或 Sherpa-ONNX TTS，支持 final text 本地播报。
+- [ ] 修改 PC 语音循环，支持云端只返回 final text、端侧 TTS 播放；保留 Gemini Live 音频播放为实验参数。
+- [ ] 完成端云 ASR 协调回归：短命令端侧识别、低置信音频云端识别、长句闲聊、多轮追问。
+- [ ] 联调 Gemini Live API 的真实音频输入、转写和工具调用，作为可选 Omni 对照链路。
 - [ ] 实现动态上下文组装机制（家庭状态、System Prompt、用户画像注入）。
 - [x] 实现 Gemini Live Function Calling 解析、工具响应回传和 `response.tool_result` 调试事件。
 - [x] 增加第一版 Python FastHomeControlLoop，明确家庭控制先走 `search_entities -> call_service`，再交给 Gemini 语音总结。
