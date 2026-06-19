@@ -13,6 +13,7 @@ from air_engine.cloud.home_assistant.client import HomeAssistantClient
 from air_engine.cloud.home_assistant.tools import HomeAssistantToolRouter
 from air_engine.cloud.models.factory import create_cloud_backend
 from air_engine.cloud.skills import ToolExecutor, create_home_assistant_skill
+from air_engine.cloud.text import create_text_backend
 from air_engine.common.env import load_env_file
 from air_engine.common.logging import configure_logging, get_logger
 from air_engine.common.protocol import ClientEvent, SessionContext
@@ -44,6 +45,7 @@ def create_app() -> FastAPI:
             model=create_cloud_backend(),
             tool_router=tool_router,
             cloud_asr=create_cloud_asr_backend(),
+            text_backend=create_text_backend(),
         )
 
         await session.start()

@@ -18,6 +18,7 @@ class RoutePolicy:
     tool_router: ToolRouter
     send_queue: object
     context: SessionContext
+    text_backend: object | None = None
 
     async def prepare_text_for_model(self, text: str) -> AgentLoopResult:
         fast_result = await FastHomeControlLoop(
@@ -47,6 +48,20 @@ class RoutePolicy:
                     agent_result.route,
                 )
                 return agent_result
+
+        if self.text_backend is not None:
+            answer = await self.text_backend.chat(text, self.context, self.context.history)
+            logger.info(
+                "route_policy.selected session_id=%s route=%s",
+                self.context.session_id,
+                "chat",
+            )
+            return AgentLoopResult(
+                text_for_model=answer,
+                handled=True,
+                route="chat",
+                is_final_text=True,
+            )
 
         logger.info(
             "route_policy.selected session_id=%s route=%s",

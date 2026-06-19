@@ -18,6 +18,9 @@ class AgentLoopResult:
     text_for_model: str
     handled: bool = False
     route: str = "chat"
+    # True when text_for_model is already user-facing final text; False when it
+    # is an internal prompt that still needs a text backend to finalize.
+    is_final_text: bool = False
 
 
 class FastHomeControlLoop:

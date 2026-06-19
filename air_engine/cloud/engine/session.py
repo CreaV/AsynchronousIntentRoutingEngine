@@ -9,6 +9,7 @@ from fastapi import WebSocket
 from air_engine.cloud.agent import RoutePolicy
 from air_engine.cloud.asr import CloudAsrBackend
 from air_engine.cloud.models.base import StreamingCognitiveBackend, ToolRouter
+from air_engine.cloud.text import TextBackend
 from air_engine.common.logging import get_logger
 from air_engine.common.protocol import ClientEvent, ClientEventType, SessionContext
 
@@ -23,12 +24,14 @@ class CognitiveSession:
         model: StreamingCognitiveBackend,
         tool_router: ToolRouter,
         cloud_asr: CloudAsrBackend | None = None,
+        text_backend: TextBackend | None = None,
     ) -> None:
         self.websocket = websocket
         self.context = context
         self.model = model
         self.tool_router = tool_router
         self.cloud_asr = cloud_asr
+        self.text_backend = text_backend
         self.receive_queue: asyncio.Queue = asyncio.Queue()
         self.send_queue: asyncio.Queue = asyncio.Queue()
         self.audio_input_chunks: list[bytes] = []
@@ -147,7 +150,12 @@ class CognitiveSession:
             logger.info("voice.input_text session_id=%s text=%s", self.context.session_id, text)
             return text
 
-        result = await RoutePolicy(self.tool_router, self.send_queue, self.context).prepare_text_for_model(text)
+        result = await RoutePolicy(
+            self.tool_router,
+            self.send_queue,
+            self.context,
+            text_backend=self.text_backend,
+        ).prepare_text_for_model(text)
         logger.info(
             "voice.input_text session_id=%s route=%s handled=%s text=%s",
             self.context.session_id,
@@ -156,16 +164,26 @@ class CognitiveSession:
             result.text_for_model,
         )
         if result.handled:
+            final_text = result.text_for_model
+            if not result.is_final_text and self.text_backend is not None:
+                final_text = await self.text_backend.finalize(result.text_for_model, self.context)
+                logger.info(
+                    "voice.finalize session_id=%s route=%s text=%s",
+                    self.context.session_id,
+                    result.route,
+                    final_text,
+                )
             logger.info(
                 "voice.output_text session_id=%s route=%s text=%s",
                 self.context.session_id,
                 result.route,
-                result.text_for_model,
+                final_text,
             )
+            self._remember_turn(text, final_text)
             if _direct_text_response_enabled():
-                await self._send_direct_text_response(result.text_for_model, result.route)
+                await self._send_direct_text_response(final_text, result.route)
                 return None
-            return _exact_speech_prompt(result.text_for_model)
+            return _exact_speech_prompt(final_text)
         return result.text_for_model
 
     async def _send_direct_text_response(self, text: str, route: str) -> None:
@@ -184,6 +202,15 @@ class CognitiveSession:
                 "text": text,
             }
         )
+
+    def _remember_turn(self, user_text: str, assistant_text: str) -> None:
+        if user_text:
+            self.context.history.append({"role": "user", "content": user_text})
+        if assistant_text:
+            self.context.history.append({"role": "assistant", "content": assistant_text})
+        max_messages = 24
+        if len(self.context.history) > max_messages:
+            self.context.history = self.context.history[-max_messages:]
 
     async def _send_worker(self) -> None:
         try:

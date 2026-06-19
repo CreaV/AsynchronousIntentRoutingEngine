@@ -300,6 +300,25 @@ Optional Omni  Gemini Live / Realtime Voice
 
 当前仍保留已有 `StreamingCognitiveBackend` 适配层用于兼容 mock、Gemini Live 和 cascaded 骨架；后续主线会把它拆成更明确的 `CloudAsrBackend`、`TextAgentBackend` 和 `EdgeTtsBackend`。
 
+### 文本后端：闲聊 + 工具结果成稿
+
+主链路下「文本回复」由独立的 `TextBackend`（`air_engine/cloud/text`）负责，而不是借用 Planner 或 Omni：
+
+- `chat`：自由闲聊和一般问答，带多轮上下文（`SessionContext.history`），输出适合语音播报的口语短句。
+- `finalize`：把 Fast/LLM Agent 产出的内部 prompt（工具执行结果、观察）成稿为一句面向用户的播报文本。
+
+这解决了两个问题：闲聊不再依赖把工具规划器当聊天模型用；`AIR_DIRECT_TEXT_RESPONSE=1` 时端侧 TTS 不会把「请用一句中文告诉用户结果」这类 prompt 逐字念出来。
+
+`AgentLoopResult.is_final_text` 标记 `text_for_model` 是终稿还是待成稿 prompt：闲聊和 Planner 直接 final 是终稿；FastHomeControlLoop 的工具结果和 max-steps 兜底是待成稿，会先过 `TextBackend.finalize`。`LLMAgentLoop` 在没有调用任何工具就 final 时，会判定为非工具任务并把请求交还给 chat 后端。
+
+```bash
+export AIR_TEXT_BACKEND="gemini"          # 文本后端：mock / gemini / none
+export GEMINI_TEXT_MODEL="gemini-3.1-flash-lite"
+export GEMINI_TEXT_TEMPERATURE="0.6"
+```
+
+`none` 时退回旧行为（`handled=False` 交给 model backend，兼容 Gemini Live 实验链路）；`mock` 用于离线无 API key 的开发自检。
+
 环境变量方向：
 
 ```bash
@@ -942,6 +961,8 @@ python main.py
 - [x] 接入 Gemini 文本 Planner adapter，使用 `gemini-3.1-flash-lite` 输出结构化 tool/final action。
 - [x] 增加 LLM Agent 工具参数归一化，支持 Home Assistant 常见 domain 推断和默认 search limit。
 - [x] 增加 `voice.output_text` 日志和 Agent final text 严格播报提示，便于对齐日志与实际语音输出。
+- [x] 接入真实文本后端 `TextBackend`（`chat` 闲聊 + `finalize` 工具结果成稿），支持 Gemini/Mock，并加入 `SessionContext.history` 多轮上下文。
+- [x] 将闲聊从 Planner 解耦：Planner 未调用工具就 final 时交还 chat 后端，避免用工具规划器当聊天模型。
 - [ ] 增加 Weather Skill，先接入 Open-Meteo，实现 `weather.get_current` 和 `weather.get_forecast`。
 - [ ] 将 Gemini Live function declarations 改为从 `SkillRegistry` 动态生成，使 Omni 直连工具和 LLM Agent 共用同一套 ToolSpec。
 - [ ] 将 LLM Tool Call 进一步归一化为 `IntentRequest`，支持更严格的权限、追问和多步任务策略。

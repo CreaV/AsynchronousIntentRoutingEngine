@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -41,3 +41,5 @@ class SessionContext:
     locale: str = "zh-CN"
     system_prompt: str | None = None
     home_state: dict[str, Any] | None = None
+    # Multi-turn chat history: [{"role": "user"|"assistant", "content": str}, ...]
+    history: list[dict[str, str]] = field(default_factory=list)

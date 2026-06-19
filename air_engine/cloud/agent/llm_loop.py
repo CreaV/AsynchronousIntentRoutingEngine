@@ -44,6 +44,11 @@ class LLMAgentLoop:
                 action = normalized_action
 
             if action.kind == "final":
+                if not observations:
+                    # Planner produced a final answer without calling any tool:
+                    # this is not a tool task, hand off to the chat backend.
+                    self._trace("handoff_to_chat", reason="planner_final_without_tool")
+                    return AgentLoopResult(text_for_model=text, handled=False, route="chat")
                 final_text = action.final_text or text
                 logger.info(
                     "llm_agent.voice_final_text session_id=%s text=%s",
@@ -51,7 +56,12 @@ class LLMAgentLoop:
                     final_text,
                 )
                 self._trace("finish", final_text=final_text)
-                return AgentLoopResult(text_for_model=final_text, handled=True, route="llm_agent")
+                return AgentLoopResult(
+                    text_for_model=final_text,
+                    handled=True,
+                    route="llm_agent",
+                    is_final_text=True,
+                )
 
             if action.kind != "tool" or not action.tool_name:
                 self._trace("finish", reason="invalid_planner_action")
