@@ -200,7 +200,7 @@ sequenceDiagram
 - `mqtt`：端侧 MQTT 客户端，用于本地局域网设备、DIY 控制器和非 Home Assistant 自动化。
 - `system`：端侧系统动作客户端，只允许执行显式白名单里的固定命令，用于本地脚本、桌面自动化和设备命令。
 - `router`：端侧本地意图路由，当前支持 Home Assistant、MQTT 和系统白名单动作，后续扩展更多控制域。
-- `tts`：端侧 TTS 适配层，当前提供控制台 Mock，后续接 Piper、Sherpa-ONNX TTS 或本地中文 TTS。
+- `tts`：端侧 TTS 适配层，提供控制台 Mock 和 Sherpa-ONNX VITS 适配器。Sherpa-ONNX TTS 采用流式分句合成（`split_speech_chunks` 按句切分，首句先出声降低首字音延迟），并支持 `interrupt()` 在播报中途被打断（barge-in 时 `abort` 当前播放、清空后续分句）。
 - `client`：连接云端网关的 WebSocket 客户端。
 - `runtime`：端侧运行时，编排唤醒、ASR、NLU、本地执行、云端兜底、播放、打断、网络连接和重连。
 
@@ -892,6 +892,17 @@ python main.py
 
 服务将在 `ws://0.0.0.0:8000/ws` 启动，可以接收并处理端侧发送的 JSON/Audio 控制协议。
 
+### 3. 运行测试
+
+单元测试覆盖云端路由、文本后端 finalize/历史、闲聊解耦、降级兜底和端侧 TTS 分句/打断逻辑（不依赖网络和音频设备）：
+
+```bash
+/home/luo/pyvenv/base/bin/python -m pip install -r requirements-dev.txt
+PYTHON=/home/luo/pyvenv/base/bin/python ./run_tests.sh
+```
+
+本机的 ROS 环境会污染 pytest 插件，`run_tests.sh` 会禁用插件自动加载并只显式启用 `pytest-asyncio`。
+
 ---
 
 ## 开发计划 (Roadmap)
@@ -936,6 +947,7 @@ python main.py
 - [ ] 实现生产端侧麦克风录音与本地播放器适配（`sounddevice`/`pyaudio` 或设备原生 SDK）。
 - [x] 实现 Jitter Buffer 缓冲池基础结构。
 - [x] 完成端侧打断基础路径（检测到说话即刻清空 Jitter Buffer 并上报中断信号）。
+- [x] 端侧 Sherpa-ONNX TTS 流式分句合成 + 可打断（barge-in 中途 abort 播放、清空后续分句）。
 - [ ] 建立 Home Assistant area/entity 映射，替换当前简化槽位映射。
 
 ### Phase 3: 认知流与大模型集成 (Cognitive Engine & Cloud Backends)
@@ -963,6 +975,8 @@ python main.py
 - [x] 增加 `voice.output_text` 日志和 Agent final text 严格播报提示，便于对齐日志与实际语音输出。
 - [x] 接入真实文本后端 `TextBackend`（`chat` 闲聊 + `finalize` 工具结果成稿），支持 Gemini/Mock，并加入 `SessionContext.history` 多轮上下文。
 - [x] 将闲聊从 Planner 解耦：Planner 未调用工具就 final 时交还 chat 后端，避免用工具规划器当聊天模型。
+- [x] 后端错误处理与优雅降级：Cloud ASR / Planner / Text 后端失败或超时时播报兜底话术，不再沉默或抛栈、不念内部 prompt。
+- [x] 增加 pytest 回归测试（路由、finalize、history、闲聊解耦、降级、端侧 TTS 分句/打断），见 `tests/` 与 `run_tests.sh`。
 - [ ] 增加 Weather Skill，先接入 Open-Meteo，实现 `weather.get_current` 和 `weather.get_forecast`。
 - [ ] 将 Gemini Live function declarations 改为从 `SkillRegistry` 动态生成，使 Omni 直连工具和 LLM Agent 共用同一套 ToolSpec。
 - [ ] 将 LLM Tool Call 进一步归一化为 `IntentRequest`，支持更严格的权限、追问和多步任务策略。

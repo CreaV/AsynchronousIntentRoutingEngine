@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any
 
@@ -22,6 +23,11 @@ FINALIZE_SYSTEM = (
     "如果信息里包含 error 或 enabled=false，要说明没有真正执行成功。"
 )
 
+# Spoken when the model is unreachable, so the user hears a graceful line
+# instead of silence, a stack trace, or a raw internal prompt.
+CHAT_FALLBACK = "抱歉，我现在好像连不上网络，待会儿再聊好吗？"
+FINALIZE_FALLBACK = "抱歉，我这边出了点问题，刚才的操作可能没成功。"
+
 
 class GeminiText:
     """Gemini text backend for chitchat and tool-result finalization."""
@@ -32,11 +38,13 @@ class GeminiText:
         model: str = "gemini-3.1-flash-lite",
         temperature: float = 0.6,
         max_history_messages: int = 12,
+        timeout_seconds: float = 20.0,
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.temperature = temperature
         self.max_history_messages = max_history_messages
+        self.timeout_seconds = timeout_seconds
 
     @classmethod
     def from_env(cls) -> "GeminiText":
@@ -47,6 +55,7 @@ class GeminiText:
                 os.getenv("GEMINI_CHAT_MODEL", "gemini-3.1-flash-lite"),
             ),
             temperature=float(os.getenv("GEMINI_TEXT_TEMPERATURE", "0.6")),
+            timeout_seconds=float(os.getenv("GEMINI_TEXT_TIMEOUT", "20")),
         )
 
     async def chat(
@@ -64,12 +73,13 @@ class GeminiText:
             role = "user" if message.get("role") == "user" else "model"
             contents.append({"role": role, "parts": [{"text": text}]})
         contents.append({"role": "user", "parts": [{"text": user_text}]})
-        return await self._generate(contents, system, self.temperature) or "我在，你可以再说一次吗？"
+        return await self._generate(contents, system, self.temperature) or CHAT_FALLBACK
 
     async def finalize(self, instruction: str, context: SessionContext) -> str:
         contents = [{"role": "user", "parts": [{"text": instruction}]}]
-        # Fall back to the raw instruction only if the model is unavailable.
-        return await self._generate(contents, FINALIZE_SYSTEM, 0.2) or instruction
+        # On failure, return a safe generic line rather than reading the raw
+        # internal prompt aloud.
+        return await self._generate(contents, FINALIZE_SYSTEM, 0.2) or FINALIZE_FALLBACK
 
     async def _generate(
         self,
@@ -88,16 +98,27 @@ class GeminiText:
             logger.warning("gemini_text.missing_dependency")
             return ""
 
-        client = genai.Client(api_key=self.api_key)
-        response = await client.aio.models.generate_content(
-            model=self.model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                temperature=temperature,
-                system_instruction=system_instruction,
-                max_output_tokens=512,
-            ),
-        )
+        try:
+            client = genai.Client(api_key=self.api_key)
+            response = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        temperature=temperature,
+                        system_instruction=system_instruction,
+                        max_output_tokens=512,
+                    ),
+                ),
+                timeout=self.timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("gemini_text.timeout model=%s seconds=%s", self.model, self.timeout_seconds)
+            return ""
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully on any backend error
+            logger.warning("gemini_text.error model=%s error=%s", self.model, exc)
+            return ""
+
         text = (getattr(response, "text", "") or "").strip()
         logger.info("gemini_text.reply model=%s length=%s", self.model, len(text))
         return text

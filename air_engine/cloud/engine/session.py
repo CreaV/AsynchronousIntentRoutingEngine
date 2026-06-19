@@ -15,6 +15,10 @@ from air_engine.common.protocol import ClientEvent, ClientEventType, SessionCont
 
 logger = get_logger(__name__)
 
+# Spoken when a cloud backend (ASR / planner / text) fails, so the user hears a
+# graceful line instead of silence or a stack trace.
+DEGRADATION_TEXT = "抱歉，我这边好像出了点问题，请稍后再试一次。"
+
 
 class CognitiveSession:
     def __init__(
@@ -99,11 +103,18 @@ class CognitiveSession:
             return
 
         if _cloud_audio_asr_enabled() and self.cloud_asr is not None:
-            result = await self.cloud_asr.transcribe(
-                audio_chunks,
-                sample_rate=self.audio_input_sample_rate,
-                context=self.context,
-            )
+            try:
+                result = await self.cloud_asr.transcribe(
+                    audio_chunks,
+                    sample_rate=self.audio_input_sample_rate,
+                    context=self.context,
+                )
+            except Exception as exc:  # noqa: BLE001 - degrade gracefully on ASR failure
+                logger.warning(
+                    "cloud_asr.error session_id=%s error=%s", self.context.session_id, exc
+                )
+                await self._emit_degradation()
+                return
             logger.info(
                 "cloud_asr.result session_id=%s source=%s language=%s confidence=%s text=%s",
                 self.context.session_id,
@@ -150,12 +161,19 @@ class CognitiveSession:
             logger.info("voice.input_text session_id=%s text=%s", self.context.session_id, text)
             return text
 
-        result = await RoutePolicy(
-            self.tool_router,
-            self.send_queue,
-            self.context,
-            text_backend=self.text_backend,
-        ).prepare_text_for_model(text)
+        try:
+            result = await RoutePolicy(
+                self.tool_router,
+                self.send_queue,
+                self.context,
+                text_backend=self.text_backend,
+            ).prepare_text_for_model(text)
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully on routing/planner failure
+            logger.warning(
+                "route_policy.error session_id=%s error=%s", self.context.session_id, exc
+            )
+            await self._emit_degradation()
+            return None
         logger.info(
             "voice.input_text session_id=%s route=%s handled=%s text=%s",
             self.context.session_id,
@@ -166,7 +184,18 @@ class CognitiveSession:
         if result.handled:
             final_text = result.text_for_model
             if not result.is_final_text and self.text_backend is not None:
-                final_text = await self.text_backend.finalize(result.text_for_model, self.context)
+                try:
+                    final_text = await self.text_backend.finalize(
+                        result.text_for_model, self.context
+                    )
+                except Exception as exc:  # noqa: BLE001 - degrade gracefully on finalize failure
+                    logger.warning(
+                        "voice.finalize_error session_id=%s error=%s",
+                        self.context.session_id,
+                        exc,
+                    )
+                    await self._emit_degradation()
+                    return None
                 logger.info(
                     "voice.finalize session_id=%s route=%s text=%s",
                     self.context.session_id,
@@ -200,6 +229,19 @@ class CognitiveSession:
                 "type": "response.text.delta",
                 "response_id": response_id,
                 "text": text,
+            }
+        )
+
+    async def _emit_degradation(self) -> None:
+        """Send a graceful spoken line when a backend fails, instead of silence."""
+        response_id = f"degraded_{self.context.session_id}"
+        logger.info("voice.degradation session_id=%s text=%s", self.context.session_id, DEGRADATION_TEXT)
+        await self.send_queue.put({"type": "response.created", "response_id": response_id})
+        await self.send_queue.put(
+            {
+                "type": "response.text.delta",
+                "response_id": response_id,
+                "text": DEGRADATION_TEXT,
             }
         )
 

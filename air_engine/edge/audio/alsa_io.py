@@ -174,6 +174,17 @@ class StreamingAlsaPcmOutput:
         self._bytes_written = 0
         self._started_at = None
 
+    async def abort(self) -> None:
+        """Stop playback immediately, discarding buffered audio (for barge-in)."""
+        if not self._process:
+            return
+        if self._process.returncode is None:
+            self._process.kill()
+            await self._process.wait()
+        self._process = None
+        self._bytes_written = 0
+        self._started_at = None
+
     def _close_timeout_seconds(self) -> float:
         bytes_per_second = max(1, self.sample_rate * 2)
         audio_seconds = self._bytes_written / bytes_per_second

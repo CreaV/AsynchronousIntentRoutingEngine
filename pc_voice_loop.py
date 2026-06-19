@@ -167,6 +167,7 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
 
     async def _speak_cloud_text(self, text: str) -> None:
         self.local_tts_active = True
+        self._is_playing_local_tts = True
         print("[edge:tts] start")
         try:
             await self.tts.speak(text)
@@ -176,6 +177,7 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         finally:
             self.last_cloud_payload_at = time.monotonic()
             self.local_tts_active = False
+            self._is_playing_local_tts = False
 
 
 class DebugVadDetector:

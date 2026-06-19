@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 
-from air_engine.edge.audio.alsa_io import AlsaPcmOutput
+from air_engine.edge.audio.alsa_io import AlsaPcmOutput, StreamingAlsaPcmOutput
+from air_engine.edge.tts.chunker import split_speech_chunks
 
 
 class SherpaOnnxTts:
@@ -33,6 +34,10 @@ class SherpaOnnxTts:
         self.provider = provider
         self.num_threads = num_threads
         self._tts = None
+        self._device = getattr(output, "device", "default")
+        self._stream: StreamingAlsaPcmOutput | None = None
+        self._stream_sample_rate: int | None = None
+        self._interrupt = asyncio.Event()
 
     @classmethod
     def from_env(cls, output_device: str = "default") -> "SherpaOnnxTts":
@@ -54,8 +59,40 @@ class SherpaOnnxTts:
         text = text.strip()
         if not text:
             return
-        pcm_audio, sample_rate = await self.synthesize_pcm(text)
-        await AlsaPcmOutput(device=self.output.device, sample_rate=sample_rate).play_pcm(pcm_audio)
+
+        self._interrupt.clear()
+        chunks = split_speech_chunks(text)
+        for chunk in chunks:
+            if self._interrupt.is_set():
+                break
+            pcm_audio, sample_rate = await self.synthesize_pcm(chunk)
+            if self._interrupt.is_set():
+                break
+            stream = self._ensure_stream(sample_rate)
+            try:
+                await stream.write(pcm_audio)
+            except (BrokenPipeError, ConnectionResetError):
+                break
+
+        if not self._interrupt.is_set() and self._stream is not None:
+            await self._stream.wait_until_drained()
+
+    async def interrupt(self) -> None:
+        """Stop the current utterance immediately for barge-in."""
+        self._interrupt.set()
+        if self._stream is not None:
+            await self._stream.abort()
+
+    def _ensure_stream(self, sample_rate: int) -> StreamingAlsaPcmOutput:
+        if self._stream is None or self._stream_sample_rate != sample_rate:
+            self._stream = StreamingAlsaPcmOutput(device=self._device, sample_rate=sample_rate)
+            self._stream_sample_rate = sample_rate
+        return self._stream
+
+    async def close(self) -> None:
+        if self._stream is not None:
+            await self._stream.close()
+            self._stream = None
 
     async def synthesize_pcm(self, text: str) -> tuple[bytes, int]:
         generated = await asyncio.to_thread(self._generate, text)

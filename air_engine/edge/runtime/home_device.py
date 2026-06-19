@@ -55,6 +55,7 @@ class HomeDeviceRuntime:
         self.asr_cloud_fallback_confidence = asr_cloud_fallback_confidence
         self.asr_cloud_fallback_min_chars = asr_cloud_fallback_min_chars
         self._is_playing_remote_audio = False
+        self._is_playing_local_tts = False
 
     async def run(self) -> None:
         await self.gateway.run(self.handle_server_event)
@@ -81,7 +82,7 @@ class HomeDeviceRuntime:
             result = await self.local_router.route(request)
             if result.handled:
                 if result.message:
-                    await self.tts.speak(result.message)
+                    await self.speak_text(result.message)
                 return
 
         if request.is_rejected:
@@ -110,10 +111,22 @@ class HomeDeviceRuntime:
     async def handle_wake_sleep(self) -> None:
         pass
 
+    async def speak_text(self, text: str) -> None:
+        if not text:
+            return
+        self._is_playing_local_tts = True
+        try:
+            await self.tts.speak(text)
+        finally:
+            self._is_playing_local_tts = False
+
     async def handle_vad_frame(self, is_speech: bool) -> None:
         state = self.vad.update(is_speech)
-        if state == VadState.SPEAKING and self._is_playing_remote_audio:
-            await self.interrupt_remote_audio()
+        if state == VadState.SPEAKING:
+            if self._is_playing_remote_audio:
+                await self.interrupt_remote_audio()
+            if self._is_playing_local_tts:
+                await self.interrupt_local_tts()
 
     async def handle_audio_frame(
         self,
@@ -128,6 +141,12 @@ class HomeDeviceRuntime:
         self.jitter_buffer.clear()
         self._is_playing_remote_audio = False
         await self.gateway.send_interrupt()
+
+    async def interrupt_local_tts(self) -> None:
+        self._is_playing_local_tts = False
+        interrupt = getattr(self.tts, "interrupt", None)
+        if interrupt is not None:
+            await interrupt()
 
     async def handle_server_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
