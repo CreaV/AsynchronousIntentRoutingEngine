@@ -5,7 +5,7 @@ import tempfile
 import wave
 from pathlib import Path
 
-from air_engine.edge.asr.base import AsrResult
+from air_engine.common.asr import AsrResult
 
 
 class FasterWhisperAsr:

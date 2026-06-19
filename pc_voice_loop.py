@@ -7,12 +7,14 @@ import os
 import time
 from typing import Any
 
-from air_engine.edge.asr import FasterWhisperAsr, MockAsr
-from air_engine.edge.asr.base import AsrResult
+from air_engine.common.asr import AsrResult
+from air_engine.common.env import load_env_file
 from air_engine.common.protocol import ServerEventType
+from air_engine.edge.asr import FasterWhisperAsr, MockAsr
 from air_engine.edge.audio.alsa_io import AlsaPcmInput, StreamingAlsaPcmOutput, pcm_rms
 from air_engine.edge.audio.vad import EnergyVadDetector, WebRtcVadDetector
 from air_engine.edge.runtime import AudioLoopConfig, EdgeAudioLoop, HomeDeviceRuntime
+from air_engine.edge.tts import ConsoleTts, SherpaOnnxTts
 from air_engine.edge.wake import (
     DisabledWakeWordDetector,
     ManualWakeWordDetector,
@@ -30,6 +32,7 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         cloud_idle_seconds: float = 1.5,
         cloud_reply_timeout_seconds: float = 45.0,
         audio_output: StreamingAlsaPcmOutput | None = None,
+        speak_cloud_text: bool = True,
         print_events: bool = True,
         print_route: bool = True,
         barge_in_enabled: bool = False,
@@ -41,6 +44,7 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         self.cloud_idle_seconds = cloud_idle_seconds
         self.cloud_reply_timeout_seconds = cloud_reply_timeout_seconds
         self.audio_output = audio_output
+        self.speak_cloud_text = speak_cloud_text
         self.print_events = print_events
         self.print_route = print_route
         self.barge_in_enabled = barge_in_enabled
@@ -48,6 +52,7 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         self.cloud_audio_bytes = 0
         self.cloud_payload_started = False
         self.last_cloud_payload_at: float | None = None
+        self.local_tts_active = False
         self.done = asyncio.Event()
 
     async def handle_utterance(self, audio_chunks: list[bytes]) -> None:
@@ -76,6 +81,8 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         self.done.set()
 
     def _playback_drained(self) -> bool:
+        if self.local_tts_active:
+            return False
         return self.audio_output is None or self.audio_output.buffered_seconds <= 0.25
 
     async def handle_vad_frame(self, is_speech: bool) -> None:
@@ -122,7 +129,10 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
             self.last_cloud_payload_at = time.monotonic()
 
         if event_type == ServerEventType.RESPONSE_TEXT_DELTA:
-            print(f"[cloud:text] {event.get('text', '')}")
+            text = str(event.get("text", "") or "")
+            print(f"[cloud:text] {text}")
+            if self.speak_cloud_text and text:
+                await self._speak_cloud_text(text)
             return
 
         if event_type == ServerEventType.TOOL_CALL:
@@ -154,6 +164,18 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         if self.print_events:
             print(f"[cloud:event] {event}")
         await super().handle_server_event(event)
+
+    async def _speak_cloud_text(self, text: str) -> None:
+        self.local_tts_active = True
+        print("[edge:tts] start")
+        try:
+            await self.tts.speak(text)
+            print("[edge:tts] done")
+        except Exception as exc:
+            print(f"[edge:tts:error] {exc}")
+        finally:
+            self.last_cloud_payload_at = time.monotonic()
+            self.local_tts_active = False
 
 
 class DebugVadDetector:
@@ -199,6 +221,7 @@ class AlwaysWakeWordDetector:
 
 
 async def main() -> None:
+    load_env_file()
     args = parse_args()
     mic = AlsaPcmInput(
         device=args.input_device,
@@ -216,6 +239,7 @@ async def main() -> None:
     runtime = DevHomeDeviceRuntime(
         gateway_url=args.gateway_url,
         asr=build_asr(args),
+        tts=build_tts(args),
         vad_detector=build_vad(args),
         cloud_fallback_enabled=not args.no_cloud_fallback,
         wake_idle_timeout_seconds=args.conversation_idle_seconds,
@@ -228,6 +252,7 @@ async def main() -> None:
         cloud_idle_seconds=args.cloud_idle_seconds,
         cloud_reply_timeout_seconds=args.cloud_reply_timeout_seconds,
         audio_output=output,
+        speak_cloud_text=args.speak_cloud_text,
         print_events=not args.quiet_cloud_events,
         print_route=not args.quiet_route,
         barge_in_enabled=args.barge_in,
@@ -337,6 +362,14 @@ def build_wake(args: argparse.Namespace):
     raise SystemExit(f"Unsupported wake mode: {args.wake_mode}")
 
 
+def build_tts(args: argparse.Namespace):
+    if args.edge_tts == "console":
+        return ConsoleTts()
+    if args.edge_tts == "sherpa-onnx":
+        return SherpaOnnxTts.from_env(output_device=args.output_device)
+    raise SystemExit(f"Unsupported edge TTS backend: {args.edge_tts}")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the edge voice loop on this PC.")
     parser.add_argument("--input-device", default="plughw:CARD=USB,DEV=0")
@@ -362,6 +395,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gateway-url", default="ws://127.0.0.1:8000/ws")
     parser.add_argument("--no-cloud-fallback", action="store_true")
     parser.add_argument("--play-cloud-audio", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--edge-tts", choices=["console", "sherpa-onnx"], default="console")
+    parser.add_argument("--speak-cloud-text", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--quiet-cloud-events", action="store_true")
     parser.add_argument("--quiet-route", action="store_true")
     parser.add_argument("--barge-in", action=argparse.BooleanOptionalAction, default=False)

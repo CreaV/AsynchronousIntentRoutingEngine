@@ -6,6 +6,7 @@ import os
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+from air_engine.cloud.asr import create_cloud_asr_backend
 from air_engine.cloud.engine.connection_manager import ConnectionManager
 from air_engine.cloud.engine.session import CognitiveSession
 from air_engine.cloud.home_assistant.client import HomeAssistantClient
@@ -42,6 +43,7 @@ def create_app() -> FastAPI:
             context=session_context,
             model=create_cloud_backend(),
             tool_router=tool_router,
+            cloud_asr=create_cloud_asr_backend(),
         )
 
         await session.start()

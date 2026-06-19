@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 
 from fastapi import WebSocket
 
 from air_engine.cloud.agent import RoutePolicy
+from air_engine.cloud.asr import CloudAsrBackend
 from air_engine.cloud.models.base import StreamingCognitiveBackend, ToolRouter
 from air_engine.common.logging import get_logger
 from air_engine.common.protocol import ClientEvent, ClientEventType, SessionContext
@@ -20,13 +22,17 @@ class CognitiveSession:
         context: SessionContext,
         model: StreamingCognitiveBackend,
         tool_router: ToolRouter,
+        cloud_asr: CloudAsrBackend | None = None,
     ) -> None:
         self.websocket = websocket
         self.context = context
         self.model = model
         self.tool_router = tool_router
+        self.cloud_asr = cloud_asr
         self.receive_queue: asyncio.Queue = asyncio.Queue()
         self.send_queue: asyncio.Queue = asyncio.Queue()
+        self.audio_input_chunks: list[bytes] = []
+        self.audio_input_sample_rate = 16000
         self.interrupt_event = asyncio.Event()
         self._audio_delta_send_count = 0
         self._send_task: asyncio.Task | None = None
@@ -40,14 +46,16 @@ class CognitiveSession:
             logger.info("session.update session_id=%s payload=%s", self.context.session_id, event.payload)
             self._update_context(event.payload)
         elif event.type == ClientEventType.INPUT_AUDIO_APPEND:
-            await self.receive_queue.put({"kind": "audio", "data": event.payload.get("audio")})
+            self._append_audio_input(event.payload.get("audio"))
         elif event.type == ClientEventType.INPUT_AUDIO_COMMIT:
             logger.info("input_audio.commit session_id=%s", self.context.session_id)
-            await self._start_model_response()
+            await self._handle_audio_commit()
         elif event.type == ClientEventType.INPUT_TEXT_COMMIT:
             raw_text = str(event.payload.get("text") or "")
             logger.info("input_text.commit session_id=%s text=%s", self.context.session_id, raw_text)
             text = await self._prepare_text_input_for_model(raw_text)
+            if text is None:
+                return
             await self.receive_queue.put({"kind": "text", "data": text})
             await self._start_model_response()
         elif event.type == ClientEventType.INTERRUPT:
@@ -70,6 +78,52 @@ class CognitiveSession:
         self.context.user_id = context.get("user_id", self.context.user_id)
         self.context.locale = context.get("locale", self.context.locale)
         self.context.system_prompt = context.get("system_prompt", self.context.system_prompt)
+        self.audio_input_sample_rate = int(context.get("sample_rate", self.audio_input_sample_rate) or 16000)
+
+    def _append_audio_input(self, audio: object) -> None:
+        if not isinstance(audio, str):
+            return
+        try:
+            self.audio_input_chunks.append(base64.b64decode(audio))
+        except Exception:
+            logger.warning("input_audio.append invalid_base64 session_id=%s", self.context.session_id)
+
+    async def _handle_audio_commit(self) -> None:
+        audio_chunks = self.audio_input_chunks
+        self.audio_input_chunks = []
+        if not audio_chunks:
+            logger.info("input_audio.commit_empty session_id=%s", self.context.session_id)
+            return
+
+        if _cloud_audio_asr_enabled() and self.cloud_asr is not None:
+            result = await self.cloud_asr.transcribe(
+                audio_chunks,
+                sample_rate=self.audio_input_sample_rate,
+                context=self.context,
+            )
+            logger.info(
+                "cloud_asr.result session_id=%s source=%s language=%s confidence=%s text=%s",
+                self.context.session_id,
+                result.source,
+                result.language,
+                result.confidence,
+                result.text,
+            )
+            text = await self._prepare_text_input_for_model(result.text)
+            if text is None:
+                return
+            await self.receive_queue.put({"kind": "text", "data": text})
+            await self._start_model_response()
+            return
+
+        for chunk in audio_chunks:
+            await self.receive_queue.put(
+                {
+                    "kind": "audio",
+                    "data": base64.b64encode(chunk).decode("utf-8"),
+                }
+            )
+        await self._start_model_response()
 
     async def _start_model_response(self) -> None:
         self.interrupt_event.clear()
@@ -88,7 +142,7 @@ class CognitiveSession:
             )
         )
 
-    async def _prepare_text_input_for_model(self, text: str) -> str:
+    async def _prepare_text_input_for_model(self, text: str) -> str | None:
         if not _cloud_tool_gate_enabled():
             logger.info("voice.input_text session_id=%s text=%s", self.context.session_id, text)
             return text
@@ -108,8 +162,28 @@ class CognitiveSession:
                 result.route,
                 result.text_for_model,
             )
+            if _direct_text_response_enabled():
+                await self._send_direct_text_response(result.text_for_model, result.route)
+                return None
             return _exact_speech_prompt(result.text_for_model)
         return result.text_for_model
+
+    async def _send_direct_text_response(self, text: str, route: str) -> None:
+        response_id = f"text_resp_{self.context.session_id}"
+        logger.info(
+            "voice.direct_text_response session_id=%s route=%s text=%s",
+            self.context.session_id,
+            route,
+            text,
+        )
+        await self.send_queue.put({"type": "response.created", "response_id": response_id})
+        await self.send_queue.put(
+            {
+                "type": "response.text.delta",
+                "response_id": response_id,
+                "text": text,
+            }
+        )
 
     async def _send_worker(self) -> None:
         try:
@@ -148,6 +222,14 @@ class CognitiveSession:
 
 def _cloud_tool_gate_enabled() -> bool:
     return os.getenv("AIR_CLOUD_TOOL_GATE", "1").lower() not in {"0", "false", "no", "off"}
+
+
+def _cloud_audio_asr_enabled() -> bool:
+    return os.getenv("AIR_CLOUD_AUDIO_ASR", "1").lower() not in {"0", "false", "no", "off"}
+
+
+def _direct_text_response_enabled() -> bool:
+    return os.getenv("AIR_DIRECT_TEXT_RESPONSE", "1").lower() not in {"0", "false", "no", "off"}
 
 
 def _exact_speech_prompt(text: str) -> str:

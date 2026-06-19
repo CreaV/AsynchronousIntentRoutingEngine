@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import asyncio
+import os
+
+from air_engine.edge.audio.alsa_io import AlsaPcmOutput
+
+
+class SherpaOnnxTts:
+    def __init__(
+        self,
+        output: AlsaPcmOutput,
+        vits_model: str | None = None,
+        vits_tokens: str | None = None,
+        vits_lexicon: str | None = None,
+        vits_data_dir: str | None = None,
+        vits_dict_dir: str | None = None,
+        tts_rule_fsts: str | None = None,
+        sid: int = 0,
+        speed: float = 1.0,
+        provider: str = "cpu",
+        num_threads: int = 2,
+    ) -> None:
+        self.output = output
+        self.vits_model = vits_model
+        self.vits_tokens = vits_tokens
+        self.vits_lexicon = vits_lexicon
+        self.vits_data_dir = vits_data_dir
+        self.vits_dict_dir = vits_dict_dir
+        self.tts_rule_fsts = tts_rule_fsts
+        self.sid = sid
+        self.speed = speed
+        self.provider = provider
+        self.num_threads = num_threads
+        self._tts = None
+
+    @classmethod
+    def from_env(cls, output_device: str = "default") -> "SherpaOnnxTts":
+        return cls(
+            output=AlsaPcmOutput(device=output_device),
+            vits_model=os.getenv("SHERPA_ONNX_TTS_VITS_MODEL"),
+            vits_tokens=os.getenv("SHERPA_ONNX_TTS_VITS_TOKENS"),
+            vits_lexicon=os.getenv("SHERPA_ONNX_TTS_VITS_LEXICON"),
+            vits_data_dir=os.getenv("SHERPA_ONNX_TTS_VITS_DATA_DIR"),
+            vits_dict_dir=os.getenv("SHERPA_ONNX_TTS_VITS_DICT_DIR"),
+            tts_rule_fsts=os.getenv("SHERPA_ONNX_TTS_RULE_FSTS"),
+            sid=int(os.getenv("SHERPA_ONNX_TTS_SID", "0")),
+            speed=float(os.getenv("SHERPA_ONNX_TTS_SPEED", "1.0")),
+            provider=os.getenv("SHERPA_ONNX_TTS_PROVIDER", "cpu"),
+            num_threads=int(os.getenv("SHERPA_ONNX_TTS_NUM_THREADS", "2")),
+        )
+
+    async def speak(self, text: str) -> None:
+        text = text.strip()
+        if not text:
+            return
+        pcm_audio, sample_rate = await self.synthesize_pcm(text)
+        await AlsaPcmOutput(device=self.output.device, sample_rate=sample_rate).play_pcm(pcm_audio)
+
+    async def synthesize_pcm(self, text: str) -> tuple[bytes, int]:
+        generated = await asyncio.to_thread(self._generate, text)
+        samples = getattr(generated, "samples")
+        sample_rate = int(getattr(generated, "sample_rate"))
+        return _float32_samples_to_pcm16(samples), sample_rate
+
+    def _generate(self, text: str):
+        return self._get_tts().generate(text, sid=self.sid, speed=self.speed)
+
+    def _get_tts(self):
+        if self._tts is not None:
+            return self._tts
+        if not self.vits_model or not self.vits_tokens:
+            raise RuntimeError("SHERPA_ONNX_TTS_VITS_MODEL and SHERPA_ONNX_TTS_VITS_TOKENS are required.")
+
+        import sherpa_onnx
+
+        vits = sherpa_onnx.OfflineTtsVitsModelConfig(
+            model=self.vits_model,
+            lexicon=self.vits_lexicon or "",
+            tokens=self.vits_tokens,
+            data_dir=self.vits_data_dir or "",
+            dict_dir=self.vits_dict_dir or "",
+        )
+        model = sherpa_onnx.OfflineTtsModelConfig(
+            vits=vits,
+            num_threads=self.num_threads,
+            provider=self.provider,
+        )
+        config = sherpa_onnx.OfflineTtsConfig(
+            model=model,
+            rule_fsts=self.tts_rule_fsts or "",
+        )
+        if not config.validate():
+            raise RuntimeError(f"Invalid Sherpa-ONNX TTS config: {config}")
+
+        self._tts = sherpa_onnx.OfflineTts(config)
+        return self._tts
+
+
+def _float32_samples_to_pcm16(samples) -> bytes:
+    import numpy as np
+
+    values = np.asarray(samples, dtype=np.float32)
+    values = np.clip(values, -1.0, 1.0)
+    return (values * 32767.0).astype(np.int16).tobytes()

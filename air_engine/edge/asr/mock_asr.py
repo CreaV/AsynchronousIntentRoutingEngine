@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from air_engine.edge.asr.base import AsrResult
+from air_engine.common.asr import AsrResult
 
 
 class MockAsr:

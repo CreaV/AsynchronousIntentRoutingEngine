@@ -107,6 +107,67 @@ graph TD
     SkillRegistry -.-> |"Observation / Tool Result"| AgentLoop
 ```
 
+## 数据流时序图
+
+下面是 cascaded 主链路的运行时时序：端侧 ASR 高置信短命令走本地路由，低置信/长句走云端 ASR 兜底，再进入文本 Agent，最终 final text 回到端侧 Sherpa-ONNX TTS 播报，并包含播放中打断（Barge-in）分支。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Mic as 麦克风(16kHz)
+    participant Wake as 唤醒/会话状态机
+    participant VAD as VAD 端点检测
+    participant EASR as 端侧 ASR<br/>(FasterWhisper)
+    participant NLU as Fast NLU
+    participant LR as 本地路由器<br/>(HA/MQTT/System)
+    participant WS as Cloud Gateway<br/>(WebSocket)
+    participant SESS as CognitiveSession
+    participant CASR as Cloud ASR<br/>(GeminiCloudAsr)
+    participant RP as RoutePolicy
+    participant AGENT as Fast/LLM AgentLoop
+    participant HA as Home Assistant / Skills
+    participant ETTS as 端侧 TTS<br/>(Sherpa-ONNX)
+    participant SPK as 扬声器
+
+    Mic->>Wake: PCM 帧
+    Wake->>VAD: 唤醒后进入 command/chitchat
+    VAD->>EASR: utterance PCM (端点闭合)
+    EASR-->>EASR: AsrResult(text, confidence, source)
+
+    alt 高置信短命令 (conf ≥ 0.85)
+        EASR->>NLU: text
+        NLU->>LR: IntentRequest(domain/action)
+        LR->>HA: 本地服务调用 (低延迟)
+        HA-->>ETTS: 执行结果 final text
+    else 低置信 / 空文本 / 长句
+        EASR->>WS: input_audio_buffer.append + commit (原始PCM)
+        WS->>SESS: 转发事件
+        SESS->>CASR: transcribe(PCM)
+        CASR-->>SESS: AsrResult(text)
+        SESS->>RP: prepare_text_for_model(text)
+        alt 明确家控
+            RP->>AGENT: FastHomeControlLoop
+            AGENT->>HA: search_entities → call_service
+        else 复杂/多步/闲聊
+            RP->>AGENT: LLMAgentLoop (GeminiPlanner)
+            AGENT->>HA: plan→tool→observe→final
+        end
+        HA-->>AGENT: observation / tool_result
+        AGENT-->>SESS: final text
+        SESS->>WS: response.text.delta (direct text)
+        WS->>ETTS: 下行 final text
+    end
+
+    ETTS->>SPK: 合成音频 → Jitter Buffer → 播放
+
+    opt 播放中用户说话 (Barge-in)
+        VAD->>SPK: 检测到 SPEAKING, 清空 Jitter Buffer
+        VAD->>WS: client.interrupt
+        WS->>SESS: interrupt()
+        SESS-->>SESS: interrupt_event.set() + 清空 send_queue
+    end
+```
+
 ## 模块边界
 
 ### `air_engine/common`
@@ -233,7 +294,7 @@ Edge Wake / VAD
 Edge ASR       faster-whisper / Sherpa-ONNX / Paraformer
 Cloud ASR      Gemini STT / Whisper API / Paraformer / provider STT
 Planner LLM    Gemini / OpenAI / Qwen / Ollama
-Edge TTS       Piper / Sherpa-ONNX TTS / Edge TTS / CosyVoice local
+Edge TTS       Sherpa-ONNX TTS
 Optional Omni  Gemini Live / Realtime Voice
 ```
 
@@ -244,8 +305,11 @@ Optional Omni  Gemini Live / Realtime Voice
 ```bash
 export AIR_CLOUD_BACKEND="cascaded"      # 主链路：Cloud ASR + Text Agent
 export AIR_CLOUD_BACKEND="gemini_live"   # 可选实验：Omni 原生音频
-export AIR_EDGE_TTS_BACKEND="piper"      # 端侧播报后端，后续接入
-export AIR_CLOUD_ASR_BACKEND="gemini"    # 云端 ASR 后端，后续接入
+export AIR_CLOUD_AUDIO_ASR="1"           # audio commit 先走 Cloud ASR，再进文本 Agent
+export AIR_CLOUD_ASR_BACKEND="gemini"    # 云端 ASR 使用 Gemini audio understanding
+export GEMINI_ASR_MODEL="gemini-2.5-flash"
+export GEMINI_ASR_LANGUAGE="zh-CN"
+export AIR_EDGE_TTS_BACKEND="sherpa-onnx"
 ```
 
 LLM Agent 配置：
@@ -569,13 +633,12 @@ python pc_voice_loop.py \
   --max-utterances 1
 ```
 
-连续对话模式适合调试“唤醒一次，连续追问”。开发 PC 上可以先用 `always` 跳过真实唤醒词，只验证 VAD、ASR、路由和云端播报：
+连续对话模式适合调试“唤醒一次，连续追问”。开发 PC 上可以先用 `always` 跳过真实唤醒词，只验证 VAD、ASR、路由和端侧 Sherpa-ONNX TTS 播报：
 
 ```bash
 python pc_voice_loop.py \
   --input-device plughw:CARD=USB,DEV=0 \
   --output-device default \
-  --output-sample-rate 24000 \
   --wake-mode always \
   --conversation-mode continuous \
   --conversation-idle-seconds 60 \
@@ -583,7 +646,21 @@ python pc_voice_loop.py \
   --whisper-model tiny \
   --whisper-compute-type int8 \
   --language zh \
-  --vad webrtc
+  --vad webrtc \
+  --edge-tts sherpa-onnx \
+  --no-play-cloud-audio
+```
+
+Sherpa-ONNX TTS 需要先配置模型文件。当前已下载并配置官方中文 VITS 模型 `sherpa-onnx-vits-zh-ll`，adapter 使用 `sherpa_onnx` Python API 直接加载模型：
+
+```bash
+export SHERPA_ONNX_TTS_VITS_MODEL="/media/luo/Game/data/code/AsynchronousIntentRoutingEngine/models/sherpa-onnx/sherpa-onnx-vits-zh-ll/model.onnx"
+export SHERPA_ONNX_TTS_VITS_TOKENS="/media/luo/Game/data/code/AsynchronousIntentRoutingEngine/models/sherpa-onnx/sherpa-onnx-vits-zh-ll/tokens.txt"
+export SHERPA_ONNX_TTS_VITS_LEXICON="/media/luo/Game/data/code/AsynchronousIntentRoutingEngine/models/sherpa-onnx/sherpa-onnx-vits-zh-ll/lexicon.txt"
+export SHERPA_ONNX_TTS_RULE_FSTS="/media/luo/Game/data/code/AsynchronousIntentRoutingEngine/models/sherpa-onnx/sherpa-onnx-vits-zh-ll/phone.fst,/media/luo/Game/data/code/AsynchronousIntentRoutingEngine/models/sherpa-onnx/sherpa-onnx-vits-zh-ll/date.fst,/media/luo/Game/data/code/AsynchronousIntentRoutingEngine/models/sherpa-onnx/sherpa-onnx-vits-zh-ll/number.fst"
+export SHERPA_ONNX_TTS_SID="0"
+export SHERPA_ONNX_TTS_PROVIDER="cpu"
+export SHERPA_ONNX_TTS_NUM_THREADS="2"
 ```
 
 如果要测试“手动唤醒一次后进入长对话窗口”，使用：
@@ -620,8 +697,8 @@ python pc_voice_loop.py \
 [asr:meta] source=... language=... confidence=...
 [asr:fallback] low-confidence edge ASR; sending original audio to cloud
 [route] intent=... target=local|cloud|reject domain=... action=...
+[cloud:text] 云端返回文本，随后由端侧 Sherpa-ONNX TTS 播报
 [cloud:tool] ...
-[cloud:audio] first chunk
 ```
 
 开启端云 ASR fallback：
@@ -639,7 +716,21 @@ python pc_voice_loop.py \
 
 如果端侧 ASR 文本为空，或 `confidence < 0.45`，脚本会把当前 utterance 的原始 16kHz PCM 音频上传给云端处理。阈值可以按实际麦克风、噪声和模型大小调高或调低。
 
-连接云端 Gemini Live 后端时，`pc_voice_loop.py` 会打印云端文本/工具事件，并把 `response.audio.delta` 按 Gemini Live 的 24kHz PCM 输出到本机播放器。开发 PC 上建议输入用 USB 麦克风的 `plughw`，输出用 `default`，让 PipeWire/ALSA 处理录放并发：
+如果只想验证云端音频输入路径，可用 wav/pcm 文件直接测试：
+
+```bash
+python cloud_audio_test.py ./sample.wav --quiet-audio
+```
+
+服务端日志应出现：
+
+```text
+input_audio.commit ...
+cloud_asr.result source=... language=... confidence=... text=...
+voice.input_text route=...
+```
+
+可选 Gemini Live 实验链路仍保留。连接 Gemini Live 后端时，`pc_voice_loop.py` 可以打印云端文本/工具事件，并把 `response.audio.delta` 按 Gemini Live 的 24kHz PCM 输出到本机播放器。主链路测试建议关闭云端音频播放，使用端侧 Sherpa-ONNX TTS：
 
 ```bash
 python pc_voice_loop.py \
@@ -795,7 +886,7 @@ python main.py
 1. **统一 ASR 路由输入**：完善 `AsrResult`，纳入文本、语言、置信度、音频时长、来源和网络状态；RoutePolicy 根据 metadata 决定端侧文本路由或云端音频重识别。
 2. **抽象 Cloud ASR Backend**：新增 `CloudAsrBackend` 接口，第一版可接 Gemini/Whisper 云端 ASR，输入 utterance PCM，输出 `AsrResult`。
 3. **调整云端会话流**：`input_audio_buffer.commit` 不再默认进入 Omni 回答，而是先走 Cloud ASR，再进入现有 `RoutePolicy -> FastHomeControlLoop / LLMAgentLoop`。
-4. **抽象 Edge TTS Backend**：新增端侧 `EdgeTts` 真实后端，优先评估 Piper 或 Sherpa-ONNX TTS；云端只返回 final text。
+4. **接入 Sherpa-ONNX Edge TTS Backend**：端侧只使用 Sherpa-ONNX TTS；云端只返回 final text。
 5. **修改 PC 语音循环**：支持 `final text -> edge tts -> output device`，保留 `--play-cloud-audio` 作为 Gemini Live 实验模式。
 6. **保留 Omni 可选链路**：Gemini Live 继续用于对照测试实时语音、多模态和工具调用，但不再要求主链路依赖它。
 7. **回归测试矩阵**：覆盖短家控、高置信端侧 ASR、低置信云端 ASR fallback、闲聊、多轮追问、打断和长时间对话。
@@ -834,10 +925,10 @@ python main.py
 - [x] 增加 Gemini Live API 后端骨架，作为可选多模态实时实验链路。
 - [x] 增加 `CascadedVoiceBackend` 骨架，作为主链路重构基础。
 - [x] 联调 Gemini Live API 的真实文本输入与音频输出。
-- [ ] 抽象 `CloudAsrBackend`，将云端音频输入先转成 `AsrResult`，再进入文本 RoutePolicy / AgentLoop。
-- [ ] 将 `input_audio_buffer.commit` 主路径改为 `Cloud ASR -> Text Agent -> final text`，而非默认 Omni 直接回答。
-- [ ] 抽象真实端侧 `EdgeTtsBackend`，接入 Piper 或 Sherpa-ONNX TTS，支持 final text 本地播报。
-- [ ] 修改 PC 语音循环，支持云端只返回 final text、端侧 TTS 播放；保留 Gemini Live 音频播放为实验参数。
+- [x] 抽象 `CloudAsrBackend`，将云端音频输入先转成 `AsrResult`，再进入文本 RoutePolicy / AgentLoop。
+- [x] 将 `input_audio_buffer.commit` 主路径改为 `Cloud ASR -> Text Agent`，而非默认 Omni 直接回答。
+- [x] 接入 Sherpa-ONNX TTS adapter，支持 final text 本地播报。
+- [x] 修改 PC 语音循环，支持云端只返回 final text、端侧 TTS 播放；保留 Gemini Live 音频播放为实验参数。
 - [ ] 完成端云 ASR 协调回归：短命令端侧识别、低置信音频云端识别、长句闲聊、多轮追问。
 - [ ] 联调 Gemini Live API 的真实音频输入、转写和工具调用，作为可选 Omni 对照链路。
 - [ ] 实现动态上下文组装机制（家庭状态、System Prompt、用户画像注入）。
