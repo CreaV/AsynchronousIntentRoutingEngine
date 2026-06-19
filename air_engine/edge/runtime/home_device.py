@@ -4,6 +4,7 @@ import base64
 from typing import Any
 
 from air_engine.common.intents import IntentResult
+from air_engine.common.logging import get_logger
 from air_engine.common.protocol import ServerEventType
 from air_engine.common.routing import IntentRequest, intent_result_to_request
 from air_engine.edge.asr.base import AsrResult, EdgeAsr, transcribe_result
@@ -23,6 +24,8 @@ from air_engine.edge.tts.base import EdgeTts
 from air_engine.edge.tts.console_tts import ConsoleTts
 from air_engine.edge.wake.session_mode import WakeSession
 
+logger = get_logger(__name__)
+
 
 class HomeDeviceRuntime:
     def __init__(
@@ -35,9 +38,10 @@ class HomeDeviceRuntime:
         cloud_fallback_enabled: bool = True,
         wake_idle_timeout_seconds: float | None = 12.0,
         edge_sample_rate: int = 16000,
-        asr_cloud_fallback_enabled: bool = False,
-        asr_cloud_fallback_confidence: float = 0.45,
+        asr_cloud_fallback_enabled: bool = True,
+        asr_cloud_fallback_confidence: float = 0.6,
         asr_cloud_fallback_min_chars: int = 1,
+        barge_in_min_speech_frames: int = 5,
     ) -> None:
         self.gateway = GatewayClient(gateway_url)
         self.vad = VadStateMachine()
@@ -56,6 +60,8 @@ class HomeDeviceRuntime:
         self.asr_cloud_fallback_min_chars = asr_cloud_fallback_min_chars
         self._is_playing_remote_audio = False
         self._is_playing_local_tts = False
+        self.barge_in_min_speech_frames = max(1, barge_in_min_speech_frames)
+        self._barge_in_speech_frames = 0
 
     async def run(self) -> None:
         await self.gateway.run(self.handle_server_event)
@@ -68,7 +74,16 @@ class HomeDeviceRuntime:
         await self.handle_asr_result(asr_result)
         text = asr_result.text
 
+        # Edge-cloud ASR fusion tier 1: when the edge transcript is unreliable
+        # (empty or low confidence), send the raw AUDIO to the cloud so the
+        # cloud ASR can re-transcribe it, instead of handing a possibly-wrong
+        # edge transcript to the LLM.
         if self._should_send_audio_to_cloud(asr_result):
+            logger.info(
+                "edge_asr.route decision=cloud_audio confidence=%s chars=%s",
+                asr_result.confidence,
+                len(text.strip()),
+            )
             await self.gateway.send_audio_for_cloud_fallback(audio_chunks, sample_rate=self.edge_sample_rate)
             self.wake_session.touch()
             return
@@ -78,9 +93,12 @@ class HomeDeviceRuntime:
         await self.handle_route_decision(text, intent, request)
         self.wake_session.touch()
 
+        # Tier 2: trusted edge transcript with a confident local intent runs on
+        # the edge for lowest latency and offline capability.
         if intent.is_local_ready:
             result = await self.local_router.route(request)
             if result.handled:
+                logger.info("edge_asr.route decision=local intent=%s", intent.name)
                 if result.message:
                     await self.speak_text(result.message)
                 return
@@ -89,9 +107,12 @@ class HomeDeviceRuntime:
             return
 
         if not self.cloud_fallback_enabled:
-            await self.tts.speak("需要云端处理")
+            await self.speak_text("需要云端处理")
             return
 
+        # Tier 3: trusted transcript but the task is chitchat / complex -> send
+        # the edge TEXT to the cloud LLM (no need to re-transcribe).
+        logger.info("edge_asr.route decision=cloud_text intent=%s", intent.name)
         await self.gateway.send_text_for_cloud_fallback(request.text)
 
     async def handle_route_decision(
@@ -121,12 +142,26 @@ class HomeDeviceRuntime:
             self._is_playing_local_tts = False
 
     async def handle_vad_frame(self, is_speech: bool) -> None:
-        state = self.vad.update(is_speech)
-        if state == VadState.SPEAKING:
-            if self._is_playing_remote_audio:
-                await self.interrupt_remote_audio()
-            if self._is_playing_local_tts:
-                await self.interrupt_local_tts()
+        self.vad.update(is_speech)
+
+        # Require sustained speech before barge-in so a single noisy frame, a
+        # click, or a TTS echo tail does not interrupt playback.
+        if is_speech:
+            self._barge_in_speech_frames += 1
+        else:
+            self._barge_in_speech_frames = 0
+
+        if not (self._is_playing_remote_audio or self._is_playing_local_tts):
+            return
+        if self._barge_in_speech_frames < self.barge_in_min_speech_frames:
+            return
+
+        logger.info("barge_in.trigger frames=%s", self._barge_in_speech_frames)
+        self._barge_in_speech_frames = 0
+        if self._is_playing_remote_audio:
+            await self.interrupt_remote_audio()
+        if self._is_playing_local_tts:
+            await self.interrupt_local_tts()
 
     async def handle_audio_frame(
         self,

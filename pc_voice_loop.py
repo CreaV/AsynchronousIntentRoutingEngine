@@ -10,7 +10,7 @@ from typing import Any
 from air_engine.common.asr import AsrResult
 from air_engine.common.env import load_env_file
 from air_engine.common.protocol import ServerEventType
-from air_engine.edge.asr import FasterWhisperAsr, MockAsr
+from air_engine.edge.asr import FasterWhisperAsr, MockAsr, SherpaOnnxAsr
 from air_engine.edge.audio.alsa_io import AlsaPcmInput, StreamingAlsaPcmOutput, pcm_rms
 from air_engine.edge.audio.vad import EnergyVadDetector, WebRtcVadDetector
 from air_engine.edge.runtime import AudioLoopConfig, EdgeAudioLoop, HomeDeviceRuntime
@@ -258,6 +258,7 @@ async def main() -> None:
         print_events=not args.quiet_cloud_events,
         print_route=not args.quiet_route,
         barge_in_enabled=args.barge_in,
+        barge_in_min_speech_frames=args.barge_in_min_frames,
     )
     wake = build_wake(args)
     if args.wake_mode == "always":
@@ -323,6 +324,8 @@ def build_vad(args: argparse.Namespace):
 def build_asr(args: argparse.Namespace):
     if args.asr == "mock":
         asr = MockAsr(fixed_text=args.mock_text)
+    elif args.asr == "sherpa-onnx":
+        asr = SherpaOnnxAsr.from_env(sample_rate=args.sample_rate)
     else:
         asr = FasterWhisperAsr(
             model_size_or_path=args.whisper_model,
@@ -402,6 +405,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--quiet-cloud-events", action="store_true")
     parser.add_argument("--quiet-route", action="store_true")
     parser.add_argument("--barge-in", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--barge-in-min-frames", type=int, default=5)
 
     parser.add_argument("--vad", choices=["energy", "webrtc"], default="energy")
     parser.add_argument("--rms-threshold", type=int, default=800)
@@ -409,9 +413,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vad-debug", action="store_true")
     parser.add_argument("--vad-debug-every", type=int, default=25)
 
-    parser.add_argument("--asr", choices=["mock", "faster-whisper"], default="mock")
-    parser.add_argument("--asr-cloud-fallback", action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument("--asr-cloud-fallback-confidence", type=float, default=0.45)
+    parser.add_argument("--asr", choices=["mock", "faster-whisper", "sherpa-onnx"], default="mock")
+    parser.add_argument("--asr-cloud-fallback", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--asr-cloud-fallback-confidence", type=float, default=0.6)
     parser.add_argument("--asr-cloud-fallback-min-chars", type=int, default=1)
     parser.add_argument("--print-asr", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--mock-text", default="打开客厅灯")

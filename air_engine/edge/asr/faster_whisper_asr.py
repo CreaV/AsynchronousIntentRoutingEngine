@@ -18,6 +18,8 @@ class FasterWhisperAsr:
         compute_type: str = "int8",
         language: str = "zh",
         sample_rate: int = 16000,
+        beam_size: int = 5,
+        initial_prompt: str | None = "以下是普通话的句子。",
     ) -> None:
         try:
             from faster_whisper import WhisperModel
@@ -26,6 +28,10 @@ class FasterWhisperAsr:
 
         self.language = language
         self.sample_rate = sample_rate
+        self.beam_size = beam_size
+        # A Simplified-Chinese prompt biases Whisper toward Simplified output
+        # (it otherwise often emits Traditional Chinese for zh).
+        self.initial_prompt = initial_prompt
         self._model = WhisperModel(
             model_size_or_path,
             device=device,
@@ -58,7 +64,8 @@ class FasterWhisperAsr:
             str(path),
             language=None if self.language == "auto" else self.language,
             vad_filter=False,
-            beam_size=1,
+            beam_size=self.beam_size,
+            initial_prompt=self.initial_prompt,
         )
         segment_list = list(segments)
         text = "".join(segment.text for segment in segment_list).strip()

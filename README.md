@@ -489,13 +489,30 @@ PCM Frame -> WakeWordDetector -> WakeSession -> VadDetector -> UtteranceBuffer -
 
 ## 端侧 ASR 策略
 
-ASR 保持可插拔。当前默认是 `MockAsr`，已增加 `FasterWhisperAsr` 作为第一版真实端侧 ASR 适配器。
+ASR 保持可插拔，提供三种适配器：`MockAsr`、`FasterWhisperAsr`、`SherpaOnnxAsr`（SenseVoice）。
 
-推荐落地顺序：
+**推荐使用 SenseVoice（Sherpa-ONNX）作为端侧主 ASR**：它是中文原生多语模型，**默认输出简体中文**（避免 Whisper 在 `zh` 下常吐繁体），中文准确率明显高于 `whisper-tiny`，CPU/int8 上更快，离线整句识别契合「录完一句再识别」的循环。`sherpa_onnx` 依赖已随端侧 TTS 一起安装。
 
 ```text
-MockAsr -> FasterWhisperAsr(tiny/base int8) -> Sherpa-ONNX ASR
+MockAsr -> FasterWhisperAsr(tiny/base int8) -> SherpaOnnxAsr(SenseVoice / Paraformer)
 ```
+
+SenseVoice 模型下载与配置：
+
+```bash
+# 模型来自 k2-fsa/sherpa-onnx release（约 1GB，含 int8）
+# 解压到 models/sherpa-onnx/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
+export SHERPA_ONNX_ASR_MODEL=".../model.int8.onnx"
+export SHERPA_ONNX_ASR_TOKENS=".../tokens.txt"
+export SHERPA_ONNX_ASR_LANGUAGE="auto"   # zh / en / yue / ja / ko / auto
+export SHERPA_ONNX_ASR_USE_ITN="1"
+export SHERPA_ONNX_ASR_PROVIDER="cpu"
+export SHERPA_ONNX_ASR_NUM_THREADS="2"
+```
+
+PC 语音循环用 `--asr sherpa-onnx` 启用。
+
+`whisper-tiny` 仍可用于无法部署 SenseVoice 的设备；其 `zh` 输出常为繁体，适配器已加简体 `initial_prompt` 偏置并把 `beam_size` 提到 5，但简体效果仍不如 SenseVoice。
 
 `whisper-tiny` 可用于第一版短句家控 Demo，尤其是 N100、x86 小主机或带 GPU 的端侧设备。为了降低 CPU 和内存占用，建议通过 `faster-whisper` 使用 CTranslate2 和 int8：
 
@@ -512,34 +529,38 @@ asr = FasterWhisperAsr(
 
 如果目标设备是树莓派或更弱的 ARM 设备，后续优先评估 Sherpa-ONNX，让 VAD、KWS 和 ASR 尽量统一在同一套端侧推理栈里。
 
-当前已加入第一版端云 ASR 协调。端侧 ASR 不再只是返回字符串，而是返回 `AsrResult`：
+端侧 ASR 不再只是返回字符串，而是返回 `AsrResult`：
 
 ```text
 text / language / language_probability / confidence / duration_seconds / source
 ```
 
-路由策略：
+**端云 ASR 融合默认开启**（`asr_cloud_fallback_enabled=True`），`handle_utterance` 是一个三层决策：
 
 ```text
-高置信端侧 ASR
--> Fast NLU / Local Router
--> 必要时以文本进入云端 Agent
+decision=cloud_audio   端侧转写不可信（空 / 置信度 < 阈值, 默认 0.6）
+                       -> 上传原始 utterance PCM 到 Cloud ASR 重新识别
+                       -> 不把可疑文字交给 NLU 或云端 LLM
 
-低置信端侧 ASR 或空文本
--> 不把可疑文本交给 NLU
--> 上传原始 utterance PCM 到 Cloud ASR
--> Cloud ASR 输出文本后进入 RoutePolicy / AgentLoop
--> final text 回到端侧 TTS 播报
+decision=local         端侧转写可信 + Fast NLU 命中本地家控意图
+                       -> 端侧本地执行（最低延迟、可离线）
+
+decision=cloud_text    端侧转写可信但是闲聊 / 复杂任务
+                       -> 直接把端侧文字交给云端 LLM（无需重新识别）
 ```
 
-这样可以保留短家控命令的低延迟端侧路径，同时给中英文混说、长句、噪声或端侧 ASR 不确定场景提供云端兜底。当前置信度来自 faster-whisper segment metadata 的启发式估计，适合路由决策，不应当当作严格概率解释。
+关键点是**「不可信就送音频、不送错字」**：这才是真正的端云融合——端侧 ASR 识别不准时，云端 ASR 重新听原始音频，而不是让云端 LLM 去理解一段已经识别错的文字。决策通过 `edge_asr.route` 日志可观测。SenseVoice 的置信度较粗（空=0.0、非空=0.9，靠空文本触发重识别）；`faster-whisper` 的置信度来自 segment metadata 的启发式估计。
 
 ## 核心机制：全双工与自然打断 (Barge-in)
 
 打断是实时流架构中体验最关键的一环：
-1. **端侧判定**：设备正在播放云端返回音频时，VAD 突然检测到用户开始说话（SPEAKING）。
-2. **端侧动作**：立刻清空本地音频播放队列（Jitter Buffer）停止播放，并向云端发送控制帧 `{"type": "client.interrupt"}`。
+1. **端侧判定**：设备正在播放（云端音频或端侧 TTS）时，VAD 检测到用户开始说话。
+2. **端侧动作**：清空本地播放队列停止播放；云端音频路径额外发送控制帧 `{"type": "client.interrupt"}`，端侧 TTS 路径调用 `tts.interrupt()`（`abort` 当前分句、清空后续）。
 3. **云端动作**：认知引擎收到中断信号，立刻切断/清空向端侧下发音频的 Async Queue，并向云端认知后端发送截断指令，对齐上下文记忆。
+
+**去抖（debounce）**：barge-in 要求**连续 N 帧语音**（`barge_in_min_speech_frames`，默认 5 帧 ≈ 100ms）才触发，中途遇静音清零。这样单个咔哒声、环境噪声或 TTS 回声残响不会误打断。`pc_voice_loop.py` 用 `--barge-in-min-frames` 调整。
+
+**关于 AEC（声学回声消除）**：开发机麦克风若没有 AEC，外放时麦克风会听到 TTS 自己的声音，可能误触发自打断。**Jabra Speak 410 等会议扬声器自带硬件 AEC，但只能消除「从它自己喇叭放出来」的声音**——必须让 TTS 播放也走 Jabra（`--output-device plughw:CARD=USB,DEV=0`），它的 AEC 才有参考信号、才能消除回声。如果播放走的是别的声卡（如系统 `default`），Jabra 的 AEC 无法工作。
 
 ---
 
@@ -652,23 +673,24 @@ python pc_voice_loop.py \
   --max-utterances 1
 ```
 
-连续对话模式适合调试“唤醒一次，连续追问”。开发 PC 上可以先用 `always` 跳过真实唤醒词，只验证 VAD、ASR、路由和端侧 Sherpa-ONNX TTS 播报：
+连续对话模式适合调试“唤醒一次，连续追问”。**推荐的全链路配置**：SenseVoice 端侧 ASR + 端云融合 + 端侧 TTS + barge-in，并把播放也走 Jabra 以启用其硬件 AEC：
 
 ```bash
 python pc_voice_loop.py \
   --input-device plughw:CARD=USB,DEV=0 \
-  --output-device default \
+  --output-device plughw:CARD=USB,DEV=0 \
   --wake-mode always \
   --conversation-mode continuous \
   --conversation-idle-seconds 60 \
-  --asr faster-whisper \
-  --whisper-model tiny \
-  --whisper-compute-type int8 \
-  --language zh \
-  --vad webrtc \
+  --asr sherpa-onnx \
+  --vad webrtc --webrtc-aggressiveness 3 \
   --edge-tts sherpa-onnx \
-  --no-play-cloud-audio
+  --no-play-cloud-audio \
+  --asr-cloud-fallback \
+  --barge-in --barge-in-min-frames 5
 ```
+
+要点：`--output-device` 指向 Jabra（`plughw:CARD=USB,DEV=0`）让 TTS 经 Jabra 喇叭播出，板载 AEC 才能消除回声；`--asr sherpa-onnx` 用 SenseVoice（简体、更准）；`--asr-cloud-fallback`（默认已开）在端侧不可信时上传音频让云端 ASR 重识别；`--barge-in-min-frames` 调整打断去抖灵敏度。如果还误打断，先用耳机排除回声，或调高 `--barge-in-min-frames` 和 `--webrtc-aggressiveness`。
 
 Sherpa-ONNX TTS 需要先配置模型文件。当前已下载并配置官方中文 VITS 模型 `sherpa-onnx-vits-zh-ll`，adapter 使用 `sherpa_onnx` Python API 直接加载模型：
 
@@ -935,6 +957,9 @@ PYTHON=/home/luo/pyvenv/base/bin/python ./run_tests.sh
 - [x] 建立 VAD 检测器接口、能量阈值实现和 WebRTC VAD 适配器。
 - [x] 建立唤醒词检测器接口、openWakeWord/Porcupine 适配器和端侧音频循环骨架。
 - [x] 增加 `faster-whisper` 端侧 ASR 适配器，支持 tiny/base int8 短句识别。
+- [x] 增加 SenseVoice（Sherpa-ONNX）端侧 ASR 适配器作为主 ASR：简体中文原生、更准更快。
+- [x] 端云 ASR 融合默认开启：端侧不可信时上传音频让云端 ASR 重识别，而非把错字交给 LLM。
+- [x] barge-in 去抖（连续 N 帧语音才打断）+ Jabra 硬件 AEC 接线说明，减少误打断。
 - [x] 建立统一 `IntentRequest` 路由模型和端侧 `LocalIntentRouter`，避免核心路径绑定 Home Assistant/Wyoming。
 - [x] 增加端侧 MQTT 本地控制适配器，支持 `mqtt.publish` 路由。
 - [x] 增加端侧系统白名单动作适配器，支持固定本地脚本/命令路由。
