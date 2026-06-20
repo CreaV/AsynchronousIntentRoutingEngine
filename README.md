@@ -594,8 +594,13 @@ EnergyVadDetector -> WebRtcVadDetector -> SileroVadDetector（当前推荐）
 家庭场景常有多人或旁人说话。当前没有麦克风阵列/波束成形（Jabra 出单路 mono），改用**声纹验证**：注册主人声音后，运行时对每段 utterance 在 ASR **之前**算声纹嵌入，与主人 profile 做 cosine 相似度比较，低于阈值就忽略（不 ASR、不路由、不上云）。
 
 - `air_engine/edge/speaker/SpeakerVerifier`：基于 `sherpa_onnx` 说话人嵌入模型（512 维）。实测同人相似度 1.0、异人 0.02 / 0.36，阈值 0.5 区分清晰。
-- 注册：`python pc_enroll_speaker.py`（默认录 5 段，生成 profile）。
-- 运行：`pc_voice_loop.py --speaker-verify`，被拒绝的 utterance 记 `speaker.rejected`。未配置 profile 时验证自动关闭（全部放行）。
+
+两种模式：
+
+1. **首位说话人锁定（推荐，免注册）**：`--speaker-primary-lock`。不需要任何注册——每轮对话里**谁先开口谁就是主要人**，本轮只认他、忽略其他人/重叠语音；会话 idle 睡眠后清空（`speaker.primary_reset`），下轮重新锁定。适合「直接多人对话、只关注发起者」的场景。
+2. **声纹注册（固定主人）**：`python pc_enroll_speaker.py` 录 5 段生成 profile，再 `--speaker-verify` 启用。只认这个注册过的人，跨会话持久。
+
+被拒绝的 utterance 记 `speaker.rejected`。未配置 profile 且未开 primary-lock 时验证关闭（全部放行）。
 
 ```bash
 export SHERPA_ONNX_VAD_MODEL=".../silero_vad.onnx"
@@ -708,10 +713,10 @@ python pc_voice_loop.py \
   --no-play-cloud-audio \
   --asr-cloud-fallback \
   --barge-in --barge-in-min-frames 5 \
-  --speaker-verify
+  --speaker-primary-lock
 ```
 
-（`--speaker-verify` 需先 `python pc_enroll_speaker.py` 注册主人声音。）
+（`--speaker-primary-lock` 免注册：每轮对话锁定首位说话人。若想固定只认某个人，改用 `--speaker-verify` 并先 `python pc_enroll_speaker.py` 注册。）
 
 要点：`--output-device` 指向 Jabra（`plughw:CARD=USB,DEV=0`）让 TTS 经 Jabra 喇叭播出，板载 AEC 才能消除回声；`--edge-output-rate 48000` 把 TTS 音频重采样到 Jabra 的硬件原生采样率（见下方说明）；`--asr sherpa-onnx` 用 SenseVoice（简体、更准）；`--asr-cloud-fallback`（默认已开）在端侧不可信时上传音频让云端 ASR 重识别；`--barge-in-min-frames` 调整打断去抖灵敏度。如果还误打断，先用耳机排除回声，或调高 `--barge-in-min-frames` 和 `--webrtc-aggressiveness`。
 
@@ -988,6 +993,7 @@ PYTHON=/home/luo/pyvenv/base/bin/python ./run_tests.sh
 - [x] barge-in 去抖（连续 N 帧语音才打断）+ Jabra 硬件 AEC 接线说明，减少误打断。
 - [x] 增加 SileroVadDetector（神经网络 VAD）+ utterance 起音去抖/最短丢弃，显著减少非人声误触发。
 - [x] 增加端侧说话人验证（声纹）+ 注册脚本：只响应主人声音，缓解多人/旁人干扰。
+- [x] 增加免注册「首位说话人锁定」模式：每轮对话锁定发起者，忽略他人，会话结束重置。
 - [x] 建立统一 `IntentRequest` 路由模型和端侧 `LocalIntentRouter`，避免核心路径绑定 Home Assistant/Wyoming。
 - [x] 增加端侧 MQTT 本地控制适配器，支持 `mqtt.publish` 路由。
 - [x] 增加端侧系统白名单动作适配器，支持固定本地脚本/命令路由。

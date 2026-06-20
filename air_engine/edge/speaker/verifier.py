@@ -22,6 +22,7 @@ class SpeakerVerifier:
         num_threads: int = 1,
         provider: str = "cpu",
         sample_rate: int = 16000,
+        dynamic: bool = False,
     ) -> None:
         self.model = model
         self.profile_path = profile_path
@@ -29,6 +30,11 @@ class SpeakerVerifier:
         self.num_threads = num_threads
         self.provider = provider
         self.sample_rate = sample_rate
+        # Dynamic "primary speaker lock": no enrollment. The first speaker of a
+        # session becomes the primary; later utterances must match. Reset
+        # between sessions via reset_dynamic().
+        self.dynamic = dynamic
+        self._dynamic_profile: list[float] | None = None
         self._extractor = None
         self._profile: list[float] | None = None
         self._profile_loaded = False
@@ -46,13 +52,30 @@ class SpeakerVerifier:
 
     def verify(self, audio_chunks: list[bytes], sample_rate: int) -> bool:
         profile = self._get_profile()
-        if profile is None:
-            # Not enrolled -> verification disabled, accept everything.
+        if profile is not None:
+            # Enrolled (static) profile mode.
+            embedding = self.embed(audio_chunks, sample_rate)
+            if not embedding:
+                return False
+            return cosine_similarity(embedding, profile) >= self.threshold
+
+        if not self.dynamic:
+            # No profile and not dynamic -> verification disabled, accept all.
             return True
+
+        # Dynamic primary-speaker lock: the first utterance of the session locks
+        # the primary speaker; later utterances must match it.
         embedding = self.embed(audio_chunks, sample_rate)
         if not embedding:
             return False
-        return cosine_similarity(embedding, profile) >= self.threshold
+        if self._dynamic_profile is None:
+            self._dynamic_profile = embedding
+            return True
+        return cosine_similarity(embedding, self._dynamic_profile) >= self.threshold
+
+    def reset_dynamic(self) -> None:
+        """Forget the locked primary speaker (call between sessions)."""
+        self._dynamic_profile = None
 
     def similarity(self, audio_chunks: list[bytes], sample_rate: int) -> float | None:
         profile = self._get_profile()

@@ -109,6 +109,7 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
 
     async def handle_wake_sleep(self) -> None:
         print("[wake] idle timeout; sleeping")
+        await super().handle_wake_sleep()
 
     async def handle_route_decision(self, text, intent, request) -> None:
         if not self.print_route:
@@ -316,11 +317,16 @@ async def main() -> None:
 
 
 def build_speaker_verifier(args: argparse.Namespace):
-    if not args.speaker_verify:
+    if not args.speaker_verify and not args.speaker_primary_lock:
         return None
     verifier = SpeakerVerifier.from_env(sample_rate=args.sample_rate)
     if args.speaker_threshold is not None:
         verifier.threshold = args.speaker_threshold
+    if args.speaker_primary_lock:
+        # Lock the first speaker of each session as primary; ignore the static
+        # enrolled profile so no enrollment is needed.
+        verifier.dynamic = True
+        verifier.profile_path = None
     return verifier
 
 
@@ -434,6 +440,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--barge-in", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--barge-in-min-frames", type=int, default=5)
     parser.add_argument("--speaker-verify", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--speaker-primary-lock", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--speaker-threshold", type=float, default=None)
 
     parser.add_argument("--vad", choices=["energy", "webrtc", "silero"], default="energy")

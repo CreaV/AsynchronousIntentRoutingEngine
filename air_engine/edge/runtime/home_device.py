@@ -141,7 +141,13 @@ class HomeDeviceRuntime:
         pass
 
     async def handle_wake_sleep(self) -> None:
-        pass
+        # End of a conversation session: forget the locked primary speaker so
+        # the next session re-picks whoever speaks first.
+        verifier = self.speaker_verifier
+        reset = getattr(verifier, "reset_dynamic", None) if verifier is not None else None
+        if reset is not None:
+            reset()
+            logger.info("speaker.primary_reset")
 
     async def speak_text(self, text: str) -> None:
         if not text:
