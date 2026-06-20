@@ -12,8 +12,10 @@ from air_engine.common.env import load_env_file
 from air_engine.common.protocol import ServerEventType
 from air_engine.edge.asr import FasterWhisperAsr, MockAsr, SherpaOnnxAsr
 from air_engine.edge.audio.alsa_io import AlsaPcmInput, StreamingAlsaPcmOutput, pcm_rms
+from air_engine.edge.audio.silero_vad import SileroVadDetector
 from air_engine.edge.audio.vad import EnergyVadDetector, WebRtcVadDetector
 from air_engine.edge.runtime import AudioLoopConfig, EdgeAudioLoop, HomeDeviceRuntime
+from air_engine.edge.speaker import SpeakerVerifier
 from air_engine.edge.tts import ConsoleTts, SherpaOnnxTts
 from air_engine.edge.wake import (
     DisabledWakeWordDetector,
@@ -259,6 +261,7 @@ async def main() -> None:
         print_route=not args.quiet_route,
         barge_in_enabled=args.barge_in,
         barge_in_min_speech_frames=args.barge_in_min_frames,
+        speaker_verifier=build_speaker_verifier(args),
     )
     wake = build_wake(args)
     if args.wake_mode == "always":
@@ -271,6 +274,8 @@ async def main() -> None:
             frame_duration_ms=args.frame_ms,
             end_silence_ms=args.end_silence_ms,
             max_utterance_ms=args.max_utterance_ms,
+            min_speech_onset_frames=args.min_speech_onset_frames,
+            min_utterance_ms=args.min_utterance_ms,
         ),
     )
 
@@ -310,9 +315,20 @@ async def main() -> None:
             print(f"[cloud:audio] total_bytes={runtime.cloud_audio_bytes}")
 
 
+def build_speaker_verifier(args: argparse.Namespace):
+    if not args.speaker_verify:
+        return None
+    verifier = SpeakerVerifier.from_env(sample_rate=args.sample_rate)
+    if args.speaker_threshold is not None:
+        verifier.threshold = args.speaker_threshold
+    return verifier
+
+
 def build_vad(args: argparse.Namespace):
     if args.vad == "energy":
         detector = EnergyVadDetector(rms_threshold=args.rms_threshold)
+    elif args.vad == "silero":
+        detector = SileroVadDetector.from_env(sample_rate=args.sample_rate)
     else:
         detector = WebRtcVadDetector(aggressiveness=args.webrtc_aggressiveness)
 
@@ -387,6 +403,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frame-ms", type=int, default=20)
     parser.add_argument("--end-silence-ms", type=int, default=700)
     parser.add_argument("--max-utterance-ms", type=int, default=12_000)
+    parser.add_argument("--min-speech-onset-frames", type=int, default=3)
+    parser.add_argument("--min-utterance-ms", type=int, default=200)
     parser.add_argument("--conversation-mode", choices=["single", "continuous"], default="single")
     parser.add_argument("--conversation-idle-seconds", type=float, default=45.0)
     parser.add_argument(
@@ -415,8 +433,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--quiet-route", action="store_true")
     parser.add_argument("--barge-in", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--barge-in-min-frames", type=int, default=5)
+    parser.add_argument("--speaker-verify", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--speaker-threshold", type=float, default=None)
 
-    parser.add_argument("--vad", choices=["energy", "webrtc"], default="energy")
+    parser.add_argument("--vad", choices=["energy", "webrtc", "silero"], default="energy")
     parser.add_argument("--rms-threshold", type=int, default=800)
     parser.add_argument("--webrtc-aggressiveness", type=int, default=2)
     parser.add_argument("--vad-debug", action="store_true")

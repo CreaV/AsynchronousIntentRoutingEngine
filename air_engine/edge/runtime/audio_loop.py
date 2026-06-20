@@ -15,6 +15,10 @@ class AudioLoopConfig:
     frame_duration_ms: int = 20
     end_silence_ms: int = 600
     max_utterance_ms: int = 12_000
+    # Require sustained speech before starting to collect, and drop utterances
+    # shorter than this, so brief non-speech transients don't become an utterance.
+    min_speech_onset_frames: int = 3
+    min_utterance_ms: int = 200
 
     @property
     def end_silence_frames(self) -> int:
@@ -23,6 +27,10 @@ class AudioLoopConfig:
     @property
     def max_utterance_frames(self) -> int:
         return max(1, self.max_utterance_ms // self.frame_duration_ms)
+
+    @property
+    def min_utterance_frames(self) -> int:
+        return max(1, self.min_utterance_ms // self.frame_duration_ms)
 
 
 @dataclass(slots=True)
@@ -62,6 +70,8 @@ class EdgeAudioLoop:
         self.wake_word_detector = wake_word_detector or DisabledWakeWordDetector()
         self.config = config or AudioLoopConfig()
         self.utterance = UtteranceBuffer()
+        self._onset_frames = 0
+        self._preroll: list[bytes] = []
 
     async def run(self, frames: AsyncIterable[bytes]) -> None:
         async for frame in frames:
@@ -80,13 +90,31 @@ class EdgeAudioLoop:
             return
 
         state = await self.runtime.handle_audio_frame(pcm_frame, self.config.sample_rate)
-        if state == VadState.SPEAKING:
-            self.utterance.append_speech(pcm_frame)
-        elif self.utterance.is_collecting:
-            self.utterance.append_silence(pcm_frame)
+        is_speech = state == VadState.SPEAKING
+
+        if self.utterance.is_collecting:
+            if is_speech:
+                self.utterance.append_speech(pcm_frame)
+            else:
+                self.utterance.append_silence(pcm_frame)
+        elif is_speech:
+            # Onset gate: only start collecting after sustained speech, keeping a
+            # short pre-roll so the start of the utterance isn't clipped.
+            self._preroll.append(pcm_frame)
+            self._onset_frames += 1
+            if self._onset_frames >= self.config.min_speech_onset_frames:
+                for frame in self._preroll:
+                    self.utterance.append_speech(frame)
+                self._preroll.clear()
+                self._onset_frames = 0
+        else:
+            self._preroll.clear()
+            self._onset_frames = 0
 
         if self._should_commit_utterance():
-            await self.runtime.handle_utterance(self.utterance.reset())
+            frames = self.utterance.reset()
+            if len(frames) >= self.config.min_utterance_frames:
+                await self.runtime.handle_utterance(frames)
 
     def _should_commit_utterance(self) -> bool:
         if not self.utterance.is_collecting:

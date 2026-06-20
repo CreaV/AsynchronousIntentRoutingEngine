@@ -573,18 +573,38 @@ VAD（Voice Activity Detection，语音活动检测）采用端侧优先策略�
 - `VadDetector`：检测器接口，输入 PCM16 mono 音频帧和采样率，输出是否有人声。
 - `VadStateMachine`：状态机，将检测结果转换为 `SILENCE`、`SPEAKING`、`MAYBE_END`。
 
-已提供两个检测器：
+已提供三个检测器：
 
 - `EnergyVadDetector`：无依赖能量阈值实现，用于本地开发、单元测试和安静环境兜底。
-- `WebRtcVadDetector`：WebRTC VAD 适配器，适合第一版真实端侧检测；需要安装兼容包，例如 `webrtcvad-wheels`。
-
-推荐演进路径：
+- `WebRtcVadDetector`：WebRTC VAD 适配器；**注意它只是「有无语音频段能量」检测，键盘/风扇/电视/音乐都会被判为 speech**，aggressiveness 只调阈值不增辨别力，容易误触发。
+- `SileroVadDetector`（**推荐**）：神经网络 VAD，经 `sherpa_onnx` 加载 `silero_vad.onnx`，区分人声/非人声远好于 WebRTC，是减少误触发的根本手段。实测静音 0/100 误判、人声 216/279 命中。`--vad silero` 启用，配 `SHERPA_ONNX_VAD_MODEL`。
 
 ```text
-EnergyVadDetector -> WebRtcVadDetector -> Silero/Sherpa-ONNX VAD
+EnergyVadDetector -> WebRtcVadDetector -> SileroVadDetector（当前推荐）
 ```
 
-端云分工保持明确：端侧负责低延迟 VAD、端点检测和 barge-in；云端只接收 `client.interrupt` 事件并停止模型输出。这样可以避免把实时打断建立在网络往返上，也能减少环境音上传。
+**起音去抖（减少误触发）**：除了换 Silero，`audio_loop.py` 还加了两道闸（对所有 VAD 生效）：
+- 起始门限 `min_speech_onset_frames`（默认 3 帧）：要连续若干帧语音才开始收音，并保留 pre-roll 不切起音；单个咔哒/瞬态不会起一段 utterance。
+- 最短 utterance `min_utterance_ms`（默认 200ms）：收完后过短的捕获直接丢弃，不进 ASR。
+
+端云分工保持明确：端侧负责低延迟 VAD、端点检测和 barge-in；云端只接收 `client.interrupt` 事件并停止模型输出。
+
+## 端侧说话人验证（只响应主人）
+
+家庭场景常有多人或旁人说话。当前没有麦克风阵列/波束成形（Jabra 出单路 mono），改用**声纹验证**：注册主人声音后，运行时对每段 utterance 在 ASR **之前**算声纹嵌入，与主人 profile 做 cosine 相似度比较，低于阈值就忽略（不 ASR、不路由、不上云）。
+
+- `air_engine/edge/speaker/SpeakerVerifier`：基于 `sherpa_onnx` 说话人嵌入模型（512 维）。实测同人相似度 1.0、异人 0.02 / 0.36，阈值 0.5 区分清晰。
+- 注册：`python pc_enroll_speaker.py`（默认录 5 段，生成 profile）。
+- 运行：`pc_voice_loop.py --speaker-verify`，被拒绝的 utterance 记 `speaker.rejected`。未配置 profile 时验证自动关闭（全部放行）。
+
+```bash
+export SHERPA_ONNX_VAD_MODEL=".../silero_vad.onnx"
+export SHERPA_ONNX_SPEAKER_MODEL=".../speaker_eres2net_zh.onnx"
+export SHERPA_ONNX_SPEAKER_PROFILE=".../owner_speaker.json"
+export SHERPA_ONNX_SPEAKER_THRESHOLD="0.5"
+```
+
+**多人/重叠的预期行为**：旁人单独说话声纹不匹配→拒绝；多人重叠时混合声纹也难匹配主人→多半拒绝（宁可忽略混乱输入）。这是端侧单麦能做到的「多说话人处理」=只响应主人。波束成形、声源分离、说话人分离式 diarization 不在当前范围。声纹 profile 属个人数据，放在已 gitignore 的 `models/` 下。
 
 ---
 
@@ -683,12 +703,15 @@ python pc_voice_loop.py \
   --conversation-mode continuous \
   --conversation-idle-seconds 60 \
   --asr sherpa-onnx \
-  --vad webrtc --webrtc-aggressiveness 3 \
+  --vad silero \
   --edge-tts sherpa-onnx --edge-output-rate 48000 \
   --no-play-cloud-audio \
   --asr-cloud-fallback \
-  --barge-in --barge-in-min-frames 5
+  --barge-in --barge-in-min-frames 5 \
+  --speaker-verify
 ```
+
+（`--speaker-verify` 需先 `python pc_enroll_speaker.py` 注册主人声音。）
 
 要点：`--output-device` 指向 Jabra（`plughw:CARD=USB,DEV=0`）让 TTS 经 Jabra 喇叭播出，板载 AEC 才能消除回声；`--edge-output-rate 48000` 把 TTS 音频重采样到 Jabra 的硬件原生采样率（见下方说明）；`--asr sherpa-onnx` 用 SenseVoice（简体、更准）；`--asr-cloud-fallback`（默认已开）在端侧不可信时上传音频让云端 ASR 重识别；`--barge-in-min-frames` 调整打断去抖灵敏度。如果还误打断，先用耳机排除回声，或调高 `--barge-in-min-frames` 和 `--webrtc-aggressiveness`。
 
@@ -963,6 +986,8 @@ PYTHON=/home/luo/pyvenv/base/bin/python ./run_tests.sh
 - [x] 增加 SenseVoice（Sherpa-ONNX）端侧 ASR 适配器作为主 ASR：简体中文原生、更准更快。
 - [x] 端云 ASR 融合默认开启：端侧不可信时上传音频让云端 ASR 重识别，而非把错字交给 LLM。
 - [x] barge-in 去抖（连续 N 帧语音才打断）+ Jabra 硬件 AEC 接线说明，减少误打断。
+- [x] 增加 SileroVadDetector（神经网络 VAD）+ utterance 起音去抖/最短丢弃，显著减少非人声误触发。
+- [x] 增加端侧说话人验证（声纹）+ 注册脚本：只响应主人声音，缓解多人/旁人干扰。
 - [x] 建立统一 `IntentRequest` 路由模型和端侧 `LocalIntentRouter`，避免核心路径绑定 Home Assistant/Wyoming。
 - [x] 增加端侧 MQTT 本地控制适配器，支持 `mqtt.publish` 路由。
 - [x] 增加端侧系统白名单动作适配器，支持固定本地脚本/命令路由。

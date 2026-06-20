@@ -42,6 +42,7 @@ class HomeDeviceRuntime:
         asr_cloud_fallback_confidence: float = 0.6,
         asr_cloud_fallback_min_chars: int = 1,
         barge_in_min_speech_frames: int = 5,
+        speaker_verifier: Any = None,
     ) -> None:
         self.gateway = GatewayClient(gateway_url)
         self.vad = VadStateMachine()
@@ -62,12 +63,22 @@ class HomeDeviceRuntime:
         self._is_playing_local_tts = False
         self.barge_in_min_speech_frames = max(1, barge_in_min_speech_frames)
         self._barge_in_speech_frames = 0
+        self.speaker_verifier = speaker_verifier
 
     async def run(self) -> None:
         await self.gateway.run(self.handle_server_event)
 
     async def handle_utterance(self, audio_chunks: list[bytes]) -> None:
         if not self.wake_session.is_awake:
+            return
+
+        # Speaker verification: only the enrolled owner is processed. Other
+        # people and overlapping speech (which won't match the profile) are
+        # ignored. Disabled when no profile is configured.
+        if self.speaker_verifier is not None and not self.speaker_verifier.verify(
+            audio_chunks, self.edge_sample_rate
+        ):
+            logger.info("speaker.rejected session_id=edge")
             return
 
         asr_result = await transcribe_result(self.asr, audio_chunks)
