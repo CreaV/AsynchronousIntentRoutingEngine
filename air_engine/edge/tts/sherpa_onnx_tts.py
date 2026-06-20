@@ -21,6 +21,7 @@ class SherpaOnnxTts:
         speed: float = 1.0,
         provider: str = "cpu",
         num_threads: int = 2,
+        output_sample_rate: int | None = None,
     ) -> None:
         self.output = output
         self.vits_model = vits_model
@@ -33,6 +34,10 @@ class SherpaOnnxTts:
         self.speed = speed
         self.provider = provider
         self.num_threads = num_threads
+        # Some USB speakers (e.g. Jabra Speak 410) accept a 16k rate in ALSA
+        # hw_params but physically clock at 48k, so plughw plays the audio too
+        # fast. Resampling TTS output to the device's native rate fixes it.
+        self.output_sample_rate = output_sample_rate
         self._tts = None
         self._device = getattr(output, "device", "default")
         self._stream: StreamingAlsaPcmOutput | None = None
@@ -40,7 +45,14 @@ class SherpaOnnxTts:
         self._interrupt = asyncio.Event()
 
     @classmethod
-    def from_env(cls, output_device: str = "default") -> "SherpaOnnxTts":
+    def from_env(
+        cls,
+        output_device: str = "default",
+        output_sample_rate: int | None = None,
+    ) -> "SherpaOnnxTts":
+        if output_sample_rate is None:
+            env_rate = os.getenv("SHERPA_ONNX_TTS_OUTPUT_SAMPLE_RATE")
+            output_sample_rate = int(env_rate) if env_rate else None
         return cls(
             output=AlsaPcmOutput(device=output_device),
             vits_model=os.getenv("SHERPA_ONNX_TTS_VITS_MODEL"),
@@ -53,6 +65,7 @@ class SherpaOnnxTts:
             speed=float(os.getenv("SHERPA_ONNX_TTS_SPEED", "1.0")),
             provider=os.getenv("SHERPA_ONNX_TTS_PROVIDER", "cpu"),
             num_threads=int(os.getenv("SHERPA_ONNX_TTS_NUM_THREADS", "2")),
+            output_sample_rate=output_sample_rate,
         )
 
     async def speak(self, text: str) -> None:
@@ -98,6 +111,9 @@ class SherpaOnnxTts:
         generated = await asyncio.to_thread(self._generate, text)
         samples = getattr(generated, "samples")
         sample_rate = int(getattr(generated, "sample_rate"))
+        if self.output_sample_rate and self.output_sample_rate != sample_rate:
+            samples = _resample(samples, sample_rate, self.output_sample_rate)
+            sample_rate = self.output_sample_rate
         return _float32_samples_to_pcm16(samples), sample_rate
 
     def _generate(self, text: str):
@@ -132,6 +148,20 @@ class SherpaOnnxTts:
 
         self._tts = sherpa_onnx.OfflineTts(config)
         return self._tts
+
+
+def _resample(samples, src_sample_rate: int, dst_sample_rate: int):
+    import numpy as np
+
+    values = np.asarray(samples, dtype=np.float32)
+    if src_sample_rate == dst_sample_rate or values.size == 0:
+        return values
+    dst_count = int(round(values.size * dst_sample_rate / src_sample_rate))
+    if dst_count <= 0:
+        return values
+    src_x = np.linspace(0.0, 1.0, values.size, endpoint=False)
+    dst_x = np.linspace(0.0, 1.0, dst_count, endpoint=False)
+    return np.interp(dst_x, src_x, values).astype(np.float32)
 
 
 def _float32_samples_to_pcm16(samples) -> bytes:

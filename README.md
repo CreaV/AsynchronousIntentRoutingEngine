@@ -684,13 +684,15 @@ python pc_voice_loop.py \
   --conversation-idle-seconds 60 \
   --asr sherpa-onnx \
   --vad webrtc --webrtc-aggressiveness 3 \
-  --edge-tts sherpa-onnx \
+  --edge-tts sherpa-onnx --edge-output-rate 48000 \
   --no-play-cloud-audio \
   --asr-cloud-fallback \
   --barge-in --barge-in-min-frames 5
 ```
 
-要点：`--output-device` 指向 Jabra（`plughw:CARD=USB,DEV=0`）让 TTS 经 Jabra 喇叭播出，板载 AEC 才能消除回声；`--asr sherpa-onnx` 用 SenseVoice（简体、更准）；`--asr-cloud-fallback`（默认已开）在端侧不可信时上传音频让云端 ASR 重识别；`--barge-in-min-frames` 调整打断去抖灵敏度。如果还误打断，先用耳机排除回声，或调高 `--barge-in-min-frames` 和 `--webrtc-aggressiveness`。
+要点：`--output-device` 指向 Jabra（`plughw:CARD=USB,DEV=0`）让 TTS 经 Jabra 喇叭播出，板载 AEC 才能消除回声；`--edge-output-rate 48000` 把 TTS 音频重采样到 Jabra 的硬件原生采样率（见下方说明）；`--asr sherpa-onnx` 用 SenseVoice（简体、更准）；`--asr-cloud-fallback`（默认已开）在端侧不可信时上传音频让云端 ASR 重识别；`--barge-in-min-frames` 调整打断去抖灵敏度。如果还误打断，先用耳机排除回声，或调高 `--barge-in-min-frames` 和 `--webrtc-aggressiveness`。
+
+**播放采样率坑（语速过快）**：部分 USB 扬声器（如 Jabra Speak 410）在 ALSA `hw_params` 里"接受" 16kHz，但硬件时钟其实是 48kHz，`plughw` 不会重采样，于是 16k 的 TTS 音频被按 48k 时钟播出 → **语速快 3 倍**。解决：把端侧 TTS 重采样到设备原生采样率，用 `--edge-output-rate 48000` 或 `.env` 的 `SHERPA_ONNX_TTS_OUTPUT_SAMPLE_RATE="48000"`。走系统 `default`（PipeWire 会自动重采样）则不需要。判断设备原生采样率：`aplay -D plughw:CARD=USB,DEV=0 <某采样率的wav>` 计时，播放时长与音频时长不符即采样率不对。
 
 Sherpa-ONNX TTS 需要先配置模型文件。当前已下载并配置官方中文 VITS 模型 `sherpa-onnx-vits-zh-ll`，adapter 使用 `sherpa_onnx` Python API 直接加载模型：
 
@@ -702,6 +704,7 @@ export SHERPA_ONNX_TTS_RULE_FSTS="/media/luo/Game/data/code/AsynchronousIntentRo
 export SHERPA_ONNX_TTS_SID="0"
 export SHERPA_ONNX_TTS_PROVIDER="cpu"
 export SHERPA_ONNX_TTS_NUM_THREADS="2"
+export SHERPA_ONNX_TTS_OUTPUT_SAMPLE_RATE="48000"  # 重采样到播放设备原生采样率（Jabra=48000）
 ```
 
 如果要测试“手动唤醒一次后进入长对话窗口”，使用：

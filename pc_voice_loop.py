@@ -371,7 +371,10 @@ def build_tts(args: argparse.Namespace):
     if args.edge_tts == "console":
         return ConsoleTts()
     if args.edge_tts == "sherpa-onnx":
-        return SherpaOnnxTts.from_env(output_device=args.output_device)
+        return SherpaOnnxTts.from_env(
+            output_device=args.output_device,
+            output_sample_rate=args.edge_output_rate,
+        )
     raise SystemExit(f"Unsupported edge TTS backend: {args.edge_tts}")
 
 
@@ -401,6 +404,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-cloud-fallback", action="store_true")
     parser.add_argument("--play-cloud-audio", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--edge-tts", choices=["console", "sherpa-onnx"], default="console")
+    parser.add_argument(
+        "--edge-output-rate",
+        type=int,
+        default=None,
+        help="Resample edge TTS to this rate (e.g. 48000 for Jabra USB).",
+    )
     parser.add_argument("--speak-cloud-text", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--quiet-cloud-events", action="store_true")
     parser.add_argument("--quiet-route", action="store_true")

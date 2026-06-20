@@ -3,7 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from air_engine.edge.tts.chunker import split_speech_chunks
-from air_engine.edge.tts.sherpa_onnx_tts import SherpaOnnxTts
+from air_engine.edge.tts.sherpa_onnx_tts import SherpaOnnxTts, _resample
 
 
 def test_chunker_splits_on_sentence_punctuation():
@@ -20,6 +20,19 @@ def test_chunker_caps_long_runons():
 
 def test_chunker_empty():
     assert split_speech_chunks("   ") == []
+
+
+def test_resample_changes_length_by_rate_ratio():
+    # 16000 -> 48000 should triple the sample count (so playback isn't 3x fast).
+    samples = [0.0] * 1600
+    out = _resample(samples, 16000, 48000)
+    assert len(out) == 4800
+
+
+def test_resample_noop_when_rates_match():
+    samples = [0.1, 0.2, 0.3]
+    out = _resample(samples, 16000, 16000)
+    assert len(out) == 3
 
 
 class FakeStream:
