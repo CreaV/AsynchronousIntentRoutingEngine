@@ -8,3 +8,4 @@ openwakeword
 pvporcupine
 google-genai
 sherpa-onnx
+soxr

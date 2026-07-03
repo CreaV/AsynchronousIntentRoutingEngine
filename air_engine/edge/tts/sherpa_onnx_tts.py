@@ -156,6 +156,28 @@ def _resample(samples, src_sample_rate: int, dst_sample_rate: int):
     values = np.asarray(samples, dtype=np.float32)
     if src_sample_rate == dst_sample_rate or values.size == 0:
         return values
+
+    # Prefer band-limited resamplers: linear interpolation creates imaging
+    # distortion on 16k->48k upsampling that makes the voice sound dull/raspy.
+    try:
+        import soxr
+
+        return soxr.resample(values, src_sample_rate, dst_sample_rate).astype(np.float32)
+    except ImportError:
+        pass
+
+    try:
+        from math import gcd
+
+        from scipy.signal import resample_poly
+
+        divisor = gcd(src_sample_rate, dst_sample_rate)
+        up = dst_sample_rate // divisor
+        down = src_sample_rate // divisor
+        return resample_poly(values, up, down).astype(np.float32)
+    except ImportError:
+        pass
+
     dst_count = int(round(values.size * dst_sample_rate / src_sample_rate))
     if dst_count <= 0:
         return values

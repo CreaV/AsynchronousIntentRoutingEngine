@@ -35,6 +35,22 @@ def test_resample_noop_when_rates_match():
     assert len(out) == 3
 
 
+def test_resample_preserves_tone_frequency():
+    # A 440 Hz tone upsampled 16k -> 48k must still be a 440 Hz tone: the
+    # band-limited resampler should not shift or alias the fundamental.
+    import numpy as np
+
+    src_rate, dst_rate, tone_hz = 16000, 48000, 440.0
+    t = np.arange(src_rate) / src_rate  # 1 second
+    samples = np.sin(2 * np.pi * tone_hz * t).astype(np.float32)
+
+    out = np.asarray(_resample(samples, src_rate, dst_rate))
+
+    spectrum = np.abs(np.fft.rfft(out * np.hanning(out.size)))
+    peak_hz = np.argmax(spectrum) * dst_rate / out.size
+    assert abs(peak_hz - tone_hz) < 2.0
+
+
 class FakeStream:
     def __init__(self) -> None:
         self.writes: list[bytes] = []
