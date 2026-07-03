@@ -5,7 +5,15 @@ import os
 import wave
 
 from air_engine.common.asr import AsrResult
+from air_engine.common.logging import get_logger
 from air_engine.common.protocol import SessionContext
+
+logger = get_logger(__name__)
+
+# LLM-based transcription can hallucinate fluent text on noise or silence.
+# Real Mandarin speech runs roughly 3-5 chars/second; a transcript denser than
+# this ceiling cannot have been spoken in the captured audio.
+_MAX_CHARS_PER_SECOND = 12.0
 
 
 class GeminiCloudAsr:
@@ -57,9 +65,17 @@ class GeminiCloudAsr:
                 max_output_tokens=1024,
             ),
         )
-        text = (getattr(response, "text", "") or "").strip()
+        text = _strip_transcription_quotes((getattr(response, "text", "") or "").strip())
+        if _is_implausibly_dense(text, duration_seconds):
+            logger.warning(
+                "gemini_asr.hallucination_suspected chars=%s duration=%s text=%s",
+                len(text),
+                round(duration_seconds, 2),
+                text[:80],
+            )
+            text = ""
         return AsrResult(
-            text=_strip_transcription_quotes(text),
+            text=text,
             language=context.locale or self.language_hint,
             confidence=None,
             duration_seconds=duration_seconds,
@@ -84,6 +100,12 @@ def _transcription_prompt(locale: str) -> str:
         "如果包含英文、数字、设备名或品牌名，请保留原文。"
         "只输出转写文本，不要解释，不要添加标点以外的额外内容。"
     )
+
+
+def _is_implausibly_dense(text: str, duration_seconds: float) -> bool:
+    if not text or duration_seconds <= 0:
+        return False
+    return len(text) / duration_seconds > _MAX_CHARS_PER_SECOND
 
 
 def _strip_transcription_quotes(text: str) -> str:

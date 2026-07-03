@@ -49,6 +49,36 @@ def test_fusion_can_be_disabled():
     assert runtime._should_send_audio_to_cloud(AsrResult(text="", confidence=0.0)) is False
 
 
+def test_fusion_too_few_chars_for_long_audio_goes_to_cloud():
+    # 6 seconds of speech transcribed as 2 chars: the edge ASR missed most of
+    # it, so the raw audio must be re-heard by the cloud (SenseVoice would
+    # still report confidence 0.9 here).
+    runtime = _runtime()
+    result = AsrResult(text="开灯", confidence=0.9, duration_seconds=6.0)
+    assert runtime._should_send_audio_to_cloud(result) is True
+
+
+def test_fusion_implausibly_dense_transcript_goes_to_cloud():
+    # 40 chars from 3 seconds (~13 chars/s) is faster than anyone speaks.
+    runtime = _runtime()
+    result = AsrResult(text="啊" * 40, confidence=0.9, duration_seconds=3.0)
+    assert runtime._should_send_audio_to_cloud(result) is True
+
+
+def test_fusion_normal_rate_is_trusted():
+    # ~4 chars/second is normal Mandarin speech.
+    runtime = _runtime()
+    result = AsrResult(text="帮我打开客厅的灯谢谢", confidence=0.9, duration_seconds=2.5)
+    assert runtime._should_send_audio_to_cloud(result) is False
+
+
+def test_fusion_rate_check_skips_short_captures():
+    # Short captures have too little signal for the rate heuristic.
+    runtime = _runtime()
+    result = AsrResult(text="开灯", confidence=0.9, duration_seconds=1.0)
+    assert runtime._should_send_audio_to_cloud(result) is False
+
+
 # --- barge-in debounce ---
 
 async def test_barge_in_requires_sustained_speech():

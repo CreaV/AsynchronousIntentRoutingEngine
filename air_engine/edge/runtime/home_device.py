@@ -261,12 +261,35 @@ class HomeDeviceRuntime:
         if event_type == ServerEventType.RESPONSE_TEXT_DELTA:
             self.wake_session.touch()
 
+    # Plausible Mandarin speech runs roughly 3-5 chars/second; transcripts far
+    # outside this band mean the edge ASR mis-heard (too few chars for a long
+    # capture) or hallucinated (too many), regardless of its confidence value.
+    # This matters for SenseVoice, whose confidence is binary (empty=0.0,
+    # non-empty=0.9): the rate check is the only low-confidence signal it has.
+    ASR_MIN_CHARS_PER_SECOND = 1.0
+    ASR_MAX_CHARS_PER_SECOND = 12.0
+    ASR_RATE_CHECK_MIN_SECONDS = 2.0
+
     def _should_send_audio_to_cloud(self, result: AsrResult) -> bool:
         if not self.cloud_fallback_enabled or not self.asr_cloud_fallback_enabled:
             return False
         text = result.text.strip()
         if len(text) < self.asr_cloud_fallback_min_chars:
             return True
+        if self._transcript_rate_is_implausible(text, result.duration_seconds):
+            logger.info(
+                "edge_asr.route reason=implausible_rate chars=%s duration=%s",
+                len(text),
+                result.duration_seconds,
+            )
+            return True
         if result.confidence is None:
             return False
         return result.confidence < self.asr_cloud_fallback_confidence
+
+    def _transcript_rate_is_implausible(self, text: str, duration_seconds: float | None) -> bool:
+        duration = duration_seconds or 0.0
+        if duration < self.ASR_RATE_CHECK_MIN_SECONDS:
+            return False
+        rate = len(text) / duration
+        return rate < self.ASR_MIN_CHARS_PER_SECOND or rate > self.ASR_MAX_CHARS_PER_SECOND
