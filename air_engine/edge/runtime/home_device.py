@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any
 
@@ -61,6 +62,8 @@ class HomeDeviceRuntime:
         self.asr_cloud_fallback_min_chars = asr_cloud_fallback_min_chars
         self._is_playing_remote_audio = False
         self._is_playing_local_tts = False
+        self._speak_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._speak_worker_task: asyncio.Task | None = None
         self.barge_in_min_speech_frames = max(1, barge_in_min_speech_frames)
         self._barge_in_speech_frames = 0
         self.speaker_verifier = speaker_verifier
@@ -150,13 +153,41 @@ class HomeDeviceRuntime:
             logger.info("speaker.primary_reset")
 
     async def speak_text(self, text: str) -> None:
+        """Queue text for TTS playback without blocking the caller.
+
+        Playback runs on a background worker so the audio capture loop keeps
+        feeding VAD/barge-in/wake-timeout while the device is speaking; a
+        synchronous await here would deafen the device for the whole utterance.
+        """
         if not text:
             return
-        self._is_playing_local_tts = True
-        try:
-            await self.tts.speak(text)
-        finally:
-            self._is_playing_local_tts = False
+        self._ensure_speak_worker()
+        await self._speak_queue.put(text)
+
+    @property
+    def is_local_tts_busy(self) -> bool:
+        return self._is_playing_local_tts or not self._speak_queue.empty()
+
+    def _ensure_speak_worker(self) -> None:
+        if self._speak_worker_task is None or self._speak_worker_task.done():
+            self._speak_worker_task = asyncio.get_running_loop().create_task(self._speak_worker())
+
+    async def _speak_worker(self) -> None:
+        while True:
+            text = await self._speak_queue.get()
+            self._is_playing_local_tts = True
+            try:
+                await self._play_text(text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep speaking future texts
+                logger.warning("edge_tts.play_error error=%s", exc)
+            finally:
+                self._is_playing_local_tts = False
+                self._speak_queue.task_done()
+
+    async def _play_text(self, text: str) -> None:
+        await self.tts.speak(text)
 
     async def handle_vad_frame(self, is_speech: bool) -> None:
         self.vad.update(is_speech)
@@ -195,10 +226,19 @@ class HomeDeviceRuntime:
         await self.gateway.send_interrupt()
 
     async def interrupt_local_tts(self) -> None:
+        self._clear_speak_queue()
         self._is_playing_local_tts = False
         interrupt = getattr(self.tts, "interrupt", None)
         if interrupt is not None:
             await interrupt()
+
+    def _clear_speak_queue(self) -> None:
+        while not self._speak_queue.empty():
+            try:
+                self._speak_queue.get_nowait()
+                self._speak_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
 
     async def handle_server_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")

@@ -54,7 +54,6 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         self.cloud_audio_bytes = 0
         self.cloud_payload_started = False
         self.last_cloud_payload_at: float | None = None
-        self.local_tts_active = False
         self.done = asyncio.Event()
 
     async def handle_utterance(self, audio_chunks: list[bytes]) -> None:
@@ -83,7 +82,7 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         self.done.set()
 
     def _playback_drained(self) -> bool:
-        if self.local_tts_active:
+        if self.is_local_tts_busy:
             return False
         return self.audio_output is None or self.audio_output.buffered_seconds <= 0.25
 
@@ -135,7 +134,9 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
             text = str(event.get("text", "") or "")
             print(f"[cloud:text] {text}")
             if self.speak_cloud_text and text:
-                await self._speak_cloud_text(text)
+                # Queue playback on the runtime's speak worker so this gateway
+                # receive loop keeps handling events while TTS plays.
+                await self.speak_text(text)
             return
 
         if event_type == ServerEventType.TOOL_CALL:
@@ -168,19 +169,15 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
             print(f"[cloud:event] {event}")
         await super().handle_server_event(event)
 
-    async def _speak_cloud_text(self, text: str) -> None:
-        self.local_tts_active = True
-        self._is_playing_local_tts = True
+    async def _play_text(self, text: str) -> None:
         print("[edge:tts] start")
         try:
-            await self.tts.speak(text)
+            await super()._play_text(text)
             print("[edge:tts] done")
         except Exception as exc:
             print(f"[edge:tts:error] {exc}")
         finally:
             self.last_cloud_payload_at = time.monotonic()
-            self.local_tts_active = False
-            self._is_playing_local_tts = False
 
 
 class DebugVadDetector:
