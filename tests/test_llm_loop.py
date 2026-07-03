@@ -9,6 +9,8 @@ from .conftest import DummyToolRouter
 
 
 class ScriptedPlanner:
+    chat_capable = False
+
     def __init__(self, actions: list[PlannerAction]) -> None:
         self.actions = list(actions)
         self.index = 0
@@ -18,10 +20,15 @@ class ScriptedPlanner:
         user_text: str,
         observations: list[dict[str, Any]],
         available_tools: list[dict[str, Any]],
+        context=None,
     ) -> PlannerAction:
         action = self.actions[min(self.index, len(self.actions) - 1)]
         self.index += 1
         return action
+
+
+class ChatCapablePlanner(ScriptedPlanner):
+    chat_capable = True
 
 
 async def test_planner_final_without_tool_hands_off_to_chat(context, send_queue):
@@ -55,3 +62,35 @@ async def test_planner_tool_then_final_is_handled_agent(context, send_queue):
     assert result.is_final_text is True
     assert result.text_for_model == "灯是开着的"
     assert router.calls  # the tool was actually invoked
+
+
+async def test_chat_capable_planner_answers_chitchat_directly(context, send_queue):
+    # A merged planner+chat backend answers non-tool requests itself: one LLM
+    # round trip, no handoff to a separate chat backend.
+    planner = ChatCapablePlanner([PlannerAction.final("哈哈，这个笑话很短。")])
+    result = await LLMAgentLoop(
+        DummyToolRouter(), send_queue, context, planner=planner
+    ).run_for_text("讲个笑话")
+
+    assert result.handled is True
+    assert result.route == "chat"
+    assert result.is_final_text is True
+    assert result.text_for_model == "哈哈，这个笑话很短。"
+
+
+async def test_chat_capable_planner_streaming_final(context, send_queue):
+    async def sentences():
+        yield "第一句。"
+        yield "第二句。"
+
+    planner = ChatCapablePlanner([PlannerAction.streaming_final(sentences())])
+    result = await LLMAgentLoop(
+        DummyToolRouter(), send_queue, context, planner=planner
+    ).run_for_text("讲个故事")
+
+    assert result.handled is True
+    assert result.route == "chat"
+    assert result.is_final_text is True
+    assert result.text_stream is not None
+    collected = [sentence async for sentence in result.text_stream]
+    assert collected == ["第一句。", "第二句。"]

@@ -21,6 +21,7 @@ class LLMAgentLoop:
     planner: Planner = field(default_factory=MockPlanner)
     max_steps: int = 4
     step: int = 0
+    tool_call_count: int = 0
 
     async def run_for_text(self, text: str) -> AgentLoopResult:
         observations: list[dict[str, Any]] = []
@@ -32,6 +33,7 @@ class LLMAgentLoop:
                 user_text=text,
                 observations=observations,
                 available_tools=available_tools,
+                context=self.context,
             )
             self._trace("planner_action", action=_summarize_action(action))
             normalized_action = _normalize_action(action, text)
@@ -44,11 +46,24 @@ class LLMAgentLoop:
                 action = normalized_action
 
             if action.kind == "final":
-                if not observations:
-                    # Planner produced a final answer without calling any tool:
-                    # this is not a tool task, hand off to the chat backend.
+                chat_capable = bool(getattr(self.planner, "chat_capable", False))
+                if not observations and not chat_capable:
+                    # Planner produced a final answer without calling any tool
+                    # and cannot chat itself: hand off to the chat backend.
                     self._trace("handoff_to_chat", reason="planner_final_without_tool")
                     return AgentLoopResult(text_for_model=text, handled=False, route="chat")
+                # A chat-capable planner's direct answer IS the chat reply, so
+                # chitchat costs one LLM round trip instead of planner+chat.
+                route = "llm_agent" if observations else "chat"
+                if action.final_stream is not None:
+                    self._trace("finish", final="stream", route=route)
+                    return AgentLoopResult(
+                        text_for_model="",
+                        handled=True,
+                        route=route,
+                        is_final_text=True,
+                        text_stream=action.final_stream,
+                    )
                 final_text = action.final_text or text
                 logger.info(
                     "llm_agent.voice_final_text session_id=%s text=%s",
@@ -59,7 +74,7 @@ class LLMAgentLoop:
                 return AgentLoopResult(
                     text_for_model=final_text,
                     handled=True,
-                    route="llm_agent",
+                    route=route,
                     is_final_text=True,
                 )
 
@@ -102,7 +117,8 @@ class LLMAgentLoop:
         )
 
     async def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        call_id = f"llm_agent_{self.context.session_id}_{name.replace('.', '_')}_{self.step + 1}"
+        self.tool_call_count += 1
+        call_id = f"llm_agent_{self.context.session_id}_{name.replace('.', '_')}_{self.tool_call_count}"
         logger.info("llm_agent.tool_call session_id=%s call_id=%s name=%s args=%s", self.context.session_id, call_id, name, arguments)
         await self.send_queue.put(
             {
