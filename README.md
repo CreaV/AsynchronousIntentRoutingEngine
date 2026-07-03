@@ -309,7 +309,9 @@ Optional Omni  Gemini Live / Realtime Voice
 
 这解决了两个问题：闲聊不再依赖把工具规划器当聊天模型用；`AIR_DIRECT_TEXT_RESPONSE=1` 时端侧 TTS 不会把「请用一句中文告诉用户结果」这类 prompt 逐字念出来。
 
-`AgentLoopResult.is_final_text` 标记 `text_for_model` 是终稿还是待成稿 prompt：闲聊和 Planner 直接 final 是终稿；FastHomeControlLoop 的工具结果和 max-steps 兜底是待成稿，会先过 `TextBackend.finalize`。`LLMAgentLoop` 在没有调用任何工具就 final 时，会判定为非工具任务并把请求交还给 chat 后端。
+`AgentLoopResult.is_final_text` 标记 `text_for_model` 是终稿还是待成稿 prompt：闲聊和 Planner 直接 final 是终稿；FastHomeControlLoop 的工具结果和 max-steps 兜底是待成稿，会先过 `TextBackend.finalize`。`LLMAgentLoop` 对未调工具就 final 的处理取决于 planner 能力：chat_capable planner（GeminiPlanner）的直接回答就是闲聊终稿；非 chat_capable planner（MockPlanner）交还 chat 后端。
+
+**闲聊流式下发**：chat 路径（含 chat_capable planner 的直接回答）按句边界流式发送 `response.text.delta`，端侧收到一句合成播报一句，首声不等整段回复生成完；barge-in 会中断尚未下发的句子。
 
 ```bash
 export AIR_TEXT_BACKEND="gemini"          # 文本后端：mock / gemini / none
@@ -340,7 +342,8 @@ export AIR_CLOUD_TOOL_GATE="1"
 export AIR_LLM_AGENT_ENABLED="1"
 export AIR_PLANNER_BACKEND="gemini"
 export GEMINI_PLANNER_MODEL="gemini-3.1-flash-lite"
-export GEMINI_PLANNER_TEMPERATURE="0.1"
+export GEMINI_PLANNER_TEMPERATURE="0.4"   # planner 兼任闲聊成稿，略高于纯规划
+export GEMINI_PLANNER_TIMEOUT="20"
 ```
 
 可选 Gemini Live 实验链路配置：
@@ -405,17 +408,13 @@ Planner.next_action(user_text, observations, available_tools)
 -> PlannerAction.final(...)
 ```
 
-当前已接入 `GeminiPlanner`，通过普通文本 `generate_content` 调用 `gemini-3.1-flash-lite`，要求模型只返回结构化 JSON action：
+当前 `GeminiPlanner` 使用 google-genai **原生 function calling**（`tools=` + `FunctionDeclaration`，工具名中的 `.` 会转成 `_` 并映射回来），不再要求模型手写 JSON action。Planner 请求会带上：
 
-```json
-{"kind":"tool","tool_name":"home_assistant.search_entities","arguments":{"query":"书房灯","domain":"light"}}
-```
+- `SessionContext.history` 多轮上下文（支持“把它也关掉”这类指代）；
+- 已执行工具的 function call / function response 轮次（结果 JSON 超过 4000 字符会截断，防止 `get_states` 之类的大观察撑爆 prompt）；
+- 统一的 system instruction（家控工具规则 + 口语闲聊风格）。
 
-或：
-
-```json
-{"kind":"final","final_text":"书房灯当前不可用。"}
-```
+`GeminiPlanner` 是 **chat_capable** 的：模型不调用工具直接输出的文本就是给用户的闲聊/问答终稿，按句流式下发到端侧 TTS——闲聊只需一次 LLM 往返，不再是「planner 一次 + chat 一次」。`MockPlanner` 等非 chat_capable planner 保持旧行为：final 且未调工具时交还 chat 后端。
 
 后续可以继续增加 OpenAI / Qwen / Ollama planner adapter，而不改 `LLMAgentLoop`。
 
@@ -549,7 +548,11 @@ decision=cloud_text    端侧转写可信但是闲聊 / 复杂任务
                        -> 直接把端侧文字交给云端 LLM（无需重新识别）
 ```
 
-关键点是**「不可信就送音频、不送错字」**：这才是真正的端云融合——端侧 ASR 识别不准时，云端 ASR 重新听原始音频，而不是让云端 LLM 去理解一段已经识别错的文字。决策通过 `edge_asr.route` 日志可观测。SenseVoice 的置信度较粗（空=0.0、非空=0.9，靠空文本触发重识别）；`faster-whisper` 的置信度来自 segment metadata 的启发式估计。
+关键点是**「不可信就送音频、不送错字」**：这才是真正的端云融合——端侧 ASR 识别不准时，云端 ASR 重新听原始音频，而不是让云端 LLM 去理解一段已经识别错的文字。决策通过 `edge_asr.route` 日志可观测。SenseVoice 的置信度较粗（空=0.0、非空=0.9）；`faster-whisper` 的置信度来自 segment metadata 的启发式估计。
+
+由于 SenseVoice 置信度是二值的，「不可信」的判定还叠加了**字数/时长合理性检查**（对 ≥2 秒的 utterance 生效）：正常中文语速约 3-5 字/秒，转写字数低于 1 字/秒（长音频只出两个字=漏听）或高于 12 字/秒（不可能说这么快=误识别/幻觉）都会触发云端重识别。同样的密度上限也用于云端 Gemini ASR 的输出（LLM 型转写对噪声可能编造流畅文本，超限即丢弃，见 `gemini_asr.hallucination_suspected` 日志）。
+
+Fast NLU 侧还有两类**强制上云降级**：否定句（“不要打开灯”“别开灯”——关键词匹配会看到 打开+灯 而误开灯）和复合命令（“开灯和空调”——只会执行第一个设备）。这两类文本即使端侧转写可信，也交给云端 LLM 推理。
 
 ## 核心机制：全双工与自然打断 (Barge-in)
 
@@ -973,6 +976,17 @@ PYTHON=/home/luo/pyvenv/base/bin/python ./run_tests.sh
 5. **修改 PC 语音循环**：支持 `final text -> edge tts -> output device`，保留 `--play-cloud-audio` 作为 Gemini Live 实验模式。
 6. **保留 Omni 可选链路**：Gemini Live 继续用于对照测试实时语音、多模态和工具调用，但不再要求主链路依赖它。
 7. **回归测试矩阵**：覆盖短家控、高置信端侧 ASR、低置信云端 ASR fallback、闲聊、多轮追问、打断和长时间对话。
+
+### 迭代计划：延迟、打断与音色一致性（当前迭代）
+
+按性价比排序的下一轮迭代，聚焦体验三要素：首声延迟、打断可靠性、声音品质。
+
+1. [x] **TTS 重采样换 polyphase**：`_resample` 的 `np.interp` 线性插值在 16k→48k 上采样时产生镜像失真（听感发闷、沙哑）。改为 `soxr`（优先）→ `scipy.signal.resample_poly`（次选）→ 线性插值（兜底）。
+2. [x] **TTS 播放后台化（修本地路径 barge-in）**：本地路由命中后 `speak_text` 在采音循环里同步 `await`，播报期间 VAD/打断/唤醒超时全部停摆。改为播放队列 + 后台 worker，采音循环只投递文本；barge-in 时清空队列并 abort 当前播放。
+3. [x] **chat 流式下发**：闲聊改用 `generate_content_stream`，云端按句边界切分逐句下发 `response.text.delta`，端侧收到一句合成一句，砍掉「等整段 final text 才出第一声」的串行延迟。
+4. [x] **Planner 升级为原生 function calling 并合并闲聊**：`GeminiPlanner` 弃用「prompt 里塞 JSON schema」，改用 google-genai 原生 `tools=`；传入 `SessionContext.history`（修多轮指代）；加超时、缓存 client、observations 摘要截断。planner 不调工具直接产出的文本就是闲聊终稿（且按句流式下发），消灭「planner 一次 + chat 一次」的双 LLM 往返。
+5. [x] **ASR 融合信号重做**：SenseVoice 置信度是二值（空=0.0 / 非空=0.9），「低置信走云端」实际退化为「空文本走云端」。补充字数/时长比合理性检查；Fast NLU 对否定句（"不要开灯"）和复合命令（"开灯和空调"）降级上云；Gemini 云端 ASR 输出做时长-文本 sanity check 防幻觉。
+6. [ ] **端云音色一致性**：坚持「云端只出文本、所有出声走端侧 TTS」的单一音源架构，音色一致性由架构保证。音质问题通过升级端侧模型解决（评估 kokoro-multi-lang / matcha-icefall-zh），不引入云端 TTS 补音质。若未来端侧算力不足必须引入云端 TTS，按此优先级对齐：同一模型两端部署（端侧 int8/CPU、云端 fp16/GPU，同权重同音色）> 云端 zero-shot 克隆端侧音色（CosyVoice 类，以端侧合成样本为 reference）> 蒸馏对齐（云端好嗓子批量合成语料微调端侧模型）。无论哪条路都要做响度归一化（约 -16 LUFS）、语速对齐和统一输出采样率，且混用时分工必须固定可预期（端侧=即时确认、云端=长内容），不允许随机切换音源。
 
 ### Phase 1: 基础网关与协议验证 (当前阶段)
 - [x] 搭建基于 FastAPI 和 WebSockets 的核心网关。
