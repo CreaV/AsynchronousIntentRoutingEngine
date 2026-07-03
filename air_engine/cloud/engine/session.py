@@ -157,6 +157,9 @@ class CognitiveSession:
         )
 
     async def _prepare_text_input_for_model(self, text: str) -> str | None:
+        # A new user input starts a new response; a stale barge-in flag from the
+        # previous turn must not kill the streaming reply for this one.
+        self.interrupt_event.clear()
         if not _cloud_tool_gate_enabled():
             logger.info("voice.input_text session_id=%s text=%s", self.context.session_id, text)
             return text
@@ -182,6 +185,8 @@ class CognitiveSession:
             result.text_for_model,
         )
         if result.handled:
+            if result.text_stream is not None:
+                return await self._handle_streaming_result(text, result)
             final_text = result.text_for_model
             if not result.is_final_text and self.text_backend is not None:
                 try:
@@ -214,6 +219,73 @@ class CognitiveSession:
                 return None
             return _exact_speech_prompt(final_text)
         return result.text_for_model
+
+    async def _handle_streaming_result(self, user_text: str, result) -> str | None:
+        if _direct_text_response_enabled():
+            final_text = await self._send_streaming_text_response(result.text_stream, result.route)
+            if final_text:
+                self._remember_turn(user_text, final_text)
+            return None
+
+        # Non-direct mode (e.g. the Gemini Live experimental path speaks the
+        # text itself): collect the full reply and use the exact-speech prompt.
+        sentences = [sentence async for sentence in result.text_stream]
+        final_text = "".join(sentences)
+        if not final_text:
+            await self._emit_degradation()
+            return None
+        logger.info(
+            "voice.output_text session_id=%s route=%s text=%s",
+            self.context.session_id,
+            result.route,
+            final_text,
+        )
+        self._remember_turn(user_text, final_text)
+        return _exact_speech_prompt(final_text)
+
+    async def _send_streaming_text_response(self, stream, route: str) -> str:
+        """Forward each streamed sentence as its own response.text.delta.
+
+        The edge TTS speaks sentence-by-sentence, so the first audio starts
+        before the full reply is generated. Stops early on barge-in.
+        """
+        response_id = f"text_resp_{self.context.session_id}"
+        await self.send_queue.put({"type": "response.created", "response_id": response_id})
+        parts: list[str] = []
+        try:
+            async for sentence in stream:
+                if self.interrupt_event.is_set():
+                    logger.info(
+                        "voice.stream_interrupted session_id=%s sentences=%s",
+                        self.context.session_id,
+                        len(parts),
+                    )
+                    break
+                parts.append(sentence)
+                await self.send_queue.put(
+                    {
+                        "type": "response.text.delta",
+                        "response_id": response_id,
+                        "text": sentence,
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully mid-stream
+            logger.warning(
+                "voice.stream_error session_id=%s error=%s", self.context.session_id, exc
+            )
+            if not parts:
+                await self._emit_degradation()
+                return ""
+
+        final_text = "".join(parts)
+        logger.info(
+            "voice.output_text session_id=%s route=%s streamed=%s text=%s",
+            self.context.session_id,
+            route,
+            len(parts),
+            final_text,
+        )
+        return final_text
 
     async def _send_direct_text_response(self, text: str, route: str) -> None:
         response_id = f"text_resp_{self.context.session_id}"

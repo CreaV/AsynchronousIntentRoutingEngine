@@ -21,6 +21,10 @@ class AgentLoopResult:
     # True when text_for_model is already user-facing final text; False when it
     # is an internal prompt that still needs a text backend to finalize.
     is_final_text: bool = False
+    # When set, the final text arrives as an async iterator of sentence chunks
+    # (streaming chat); text_for_model is empty and the session streams each
+    # sentence downstream as its own response.text.delta.
+    text_stream: Any = None
 
 
 class FastHomeControlLoop:

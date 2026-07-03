@@ -50,12 +50,23 @@ class RoutePolicy:
                 return agent_result
 
         if self.text_backend is not None:
-            answer = await self.text_backend.chat(text, self.context, self.context.history)
             logger.info(
                 "route_policy.selected session_id=%s route=%s",
                 self.context.session_id,
                 "chat",
             )
+            chat_stream = getattr(self.text_backend, "chat_stream", None)
+            if chat_stream is not None:
+                # Stream sentence chunks so the edge TTS can start speaking
+                # before the full reply is generated.
+                return AgentLoopResult(
+                    text_for_model="",
+                    handled=True,
+                    route="chat",
+                    is_final_text=True,
+                    text_stream=chat_stream(text, self.context, self.context.history),
+                )
+            answer = await self.text_backend.chat(text, self.context, self.context.history)
             return AgentLoopResult(
                 text_for_model=answer,
                 handled=True,
