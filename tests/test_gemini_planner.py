@@ -5,6 +5,7 @@ from google.genai import types
 from air_engine.cloud.agent.gemini_planner import (
     _build_contents,
     _compact_result,
+    _first_function_call_part,
     _sanitize_tool_name,
     _tools_config,
 )
@@ -74,6 +75,52 @@ def test_build_contents_includes_history_and_observations():
     assert contents[3].parts[0].function_call.name == "home_assistant_search_entities"
     assert contents[4].role == "tool"
     assert contents[4].parts[0].function_response.name == "home_assistant_search_entities"
+
+
+def test_build_contents_replays_thought_signature():
+    # Gemini 3 rejects the tool-result turn unless the signature it emitted on
+    # the original function call is echoed back on the replayed call part.
+    observations = [
+        {
+            "tool_name": "home_assistant.search_entities",
+            "arguments": {"query": "书房灯"},
+            "result": {"entities": []},
+            "thought_signature": b"sig-123",
+        }
+    ]
+
+    contents = _build_contents("书房灯", observations, None, types)
+
+    call_part = contents[1].parts[0]
+    assert call_part.function_call.name == "home_assistant_search_entities"
+    assert call_part.thought_signature == b"sig-123"
+
+
+def test_build_contents_without_signature_leaves_it_unset():
+    observations = [
+        {
+            "tool_name": "home_assistant.get_states",
+            "arguments": {},
+            "result": {"states": []},
+        }
+    ]
+
+    contents = _build_contents("状态", observations, None, types)
+
+    assert contents[1].parts[0].thought_signature is None
+
+
+def test_first_function_call_part_carries_signature():
+    part = types.Part.from_function_call(name="home_assistant_get_state", args={"entity_id": "light.study"})
+    part.thought_signature = b"sig-xyz"
+    content = types.Content(role="model", parts=[part])
+    candidate = types.Candidate(content=content)
+    chunk = types.GenerateContentResponse(candidates=[candidate])
+
+    found = _first_function_call_part(chunk)
+    assert found is not None
+    assert found.function_call.name == "home_assistant_get_state"
+    assert found.thought_signature == b"sig-xyz"
 
 
 def test_compact_result_truncates_huge_payloads():

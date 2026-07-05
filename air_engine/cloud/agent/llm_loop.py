@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from air_engine.cloud.agent.loop import AgentLoopResult
@@ -94,6 +94,7 @@ class LLMAgentLoop:
                         "tool_name": action.tool_name,
                         "arguments": action.arguments or {},
                         "result": result,
+                        "thought_signature": action.thought_signature,
                     }
                 )
                 continue
@@ -104,6 +105,7 @@ class LLMAgentLoop:
                     "tool_name": action.tool_name,
                     "arguments": action.arguments or {},
                     "result": result,
+                    "thought_signature": action.thought_signature,
                 }
             )
 
@@ -162,9 +164,15 @@ class LLMAgentLoop:
 
 
 def _observations_prompt(user_text: str, observations: list[dict[str, Any]]) -> str:
+    # thought_signature is opaque bytes for the planner backend only; drop it
+    # so the summary prompt stays JSON-serializable and human-readable.
+    visible = [
+        {k: v for k, v in observation.items() if k != "thought_signature"}
+        for observation in observations
+    ]
     return (
         f"用户请求：{user_text}\n"
-        f"LLM Agent 已执行工具观察：{json.dumps(observations, ensure_ascii=False)}\n"
+        f"LLM Agent 已执行工具观察：{json.dumps(visible, ensure_ascii=False)}\n"
         "请用一句中文总结结果。"
     )
 
@@ -210,7 +218,9 @@ def _normalize_action(action: PlannerAction, user_text: str) -> PlannerAction:
     arguments.setdefault("limit", 5)
     if arguments == (action.arguments or {}):
         return action
-    return PlannerAction.tool(action.tool_name, arguments)
+    # replace() keeps the thought_signature (and any other fields) intact; a
+    # fresh PlannerAction.tool() would drop it and break the tool-result turn.
+    return replace(action, arguments=arguments)
 
 
 def _infer_home_assistant_domain(*texts: str) -> str | None:

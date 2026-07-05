@@ -15,10 +15,25 @@ class PlannerAction:
     # Final answer arriving as an async iterator of sentence chunks, so the
     # reply can start playing on the edge before it is fully generated.
     final_stream: Any = None
+    # Opaque per-tool-call token the model attaches to its function-call part
+    # (Gemini 3 "thought signature"). It must be echoed back verbatim when the
+    # tool result is fed to the next planner turn, or the backend rejects the
+    # request. Backend-specific; None for planners that don't use it.
+    thought_signature: bytes | None = None
 
     @classmethod
-    def tool(cls, name: str, arguments: dict[str, Any]) -> "PlannerAction":
-        return cls(kind="tool", tool_name=name, arguments=arguments)
+    def tool(
+        cls,
+        name: str,
+        arguments: dict[str, Any],
+        thought_signature: bytes | None = None,
+    ) -> "PlannerAction":
+        return cls(
+            kind="tool",
+            tool_name=name,
+            arguments=arguments,
+            thought_signature=thought_signature,
+        )
 
     @classmethod
     def final(cls, text: str) -> "PlannerAction":

@@ -129,8 +129,9 @@ class GeminiPlanner:
                 logger.warning("gemini_planner.stream_error model=%s error=%s", self.model, exc)
                 break
 
-            call = _first_function_call(chunk)
-            if call is not None:
+            part = _first_function_call_part(chunk)
+            if part is not None:
+                call = part.function_call
                 tool_name = name_map.get(call.name, call.name)
                 arguments = dict(call.args or {})
                 logger.info(
@@ -139,7 +140,13 @@ class GeminiPlanner:
                     tool_name,
                     arguments,
                 )
-                return PlannerAction.tool(tool_name, arguments)
+                # Preserve the model's thought signature so it can be replayed
+                # on the function-call part when the tool result comes back.
+                return PlannerAction.tool(
+                    tool_name,
+                    arguments,
+                    thought_signature=getattr(part, "thought_signature", None),
+                )
 
             text_buffer += _chunk_text(chunk)
             if text_buffer.strip():
@@ -240,17 +247,17 @@ def _build_contents(
 
     for observation in observations:
         name = _sanitize_tool_name(str(observation.get("tool_name") or ""))
-        contents.append(
-            types.Content(
-                role="model",
-                parts=[
-                    types.Part.from_function_call(
-                        name=name,
-                        args=observation.get("arguments") or {},
-                    )
-                ],
-            )
+        call_part = types.Part.from_function_call(
+            name=name,
+            args=observation.get("arguments") or {},
         )
+        # Gemini 3 requires the thought signature it emitted with the original
+        # function call to be replayed here; without it the request is rejected
+        # with 400 "Function call is missing a thought_signature".
+        signature = observation.get("thought_signature")
+        if signature:
+            call_part.thought_signature = signature
+        contents.append(types.Content(role="model", parts=[call_part]))
         contents.append(
             types.Content(
                 role="tool",
@@ -275,14 +282,19 @@ def _compact_result(result: Any) -> Any:
     return {"truncated": True, "preview": encoded[:_MAX_RESULT_CHARS]}
 
 
-def _first_function_call(chunk) -> Any | None:
+def _first_function_call_part(chunk) -> Any | None:
     for candidate in getattr(chunk, "candidates", None) or []:
         content = getattr(candidate, "content", None)
         for part in getattr(content, "parts", None) or []:
             call = getattr(part, "function_call", None)
             if call is not None and getattr(call, "name", None):
-                return call
+                return part
     return None
+
+
+def _first_function_call(chunk) -> Any | None:
+    part = _first_function_call_part(chunk)
+    return part.function_call if part is not None else None
 
 
 def _chunk_text(chunk) -> str:
