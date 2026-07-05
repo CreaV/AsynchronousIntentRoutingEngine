@@ -8,15 +8,25 @@ from urllib import request
 
 
 class HomeAssistantClient:
-    def __init__(self, base_url: str | None, token: str | None) -> None:
+    def __init__(
+        self,
+        base_url: str | None,
+        token: str | None,
+        timeout_seconds: float = 5.0,
+    ) -> None:
         self.base_url = base_url.rstrip("/") if base_url else None
         self.token = token
+        # An unreachable or slow Home Assistant must fail fast: the request runs
+        # inside a serially-processed turn, so a long timeout stalls the whole
+        # conversation queue and later utterances batch up behind it.
+        self.timeout_seconds = timeout_seconds
 
     @classmethod
     def from_env(cls) -> "HomeAssistantClient":
         return cls(
             base_url=os.getenv("HOME_ASSISTANT_URL"),
             token=os.getenv("HOME_ASSISTANT_TOKEN"),
+            timeout_seconds=float(os.getenv("HOME_ASSISTANT_TIMEOUT_SECONDS", "5")),
         )
 
     @property
@@ -57,6 +67,6 @@ class HomeAssistantClient:
                 "Content-Type": "application/json",
             },
         )
-        with request.urlopen(req, timeout=10) as response:
+        with request.urlopen(req, timeout=self.timeout_seconds) as response:
             raw = response.read().decode("utf-8")
             return json.loads(raw) if raw else {}
