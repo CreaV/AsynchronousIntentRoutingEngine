@@ -233,7 +233,13 @@ class RosbridgeClient:
         finally:
             self._pending.pop(("action_result", msg_id), None)
             self._feedback_cbs.pop(msg_id, None)
+        # On rosbridge-side failures (e.g. message package not importable on
+        # the robot) "values" is a plain error string and "result" is False —
+        # normalize so callers can always treat values as a dict.
+        values = response.get("values", {})
+        if not isinstance(values, dict):
+            values = {"success": False, "message": str(values)}
         return ActionResult(
             status=int(response.get("status", 0)),
-            values=response.get("values", {}),
+            values=values,
         )
