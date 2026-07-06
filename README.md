@@ -1,4 +1,4 @@
-# Asynchronous Intent Routing Engine
+# AIRE — Asynchronous Intent Routing Engine
 
 面向家庭环境的异步意图路由引擎。系统主链路采用“端侧快速落域 + 端云 ASR 协调 + 文本 LLM Agent + Skills/MCP 工具层 + 端侧 TTS”的分层架构：端侧负责唤醒、VAD、快速 ASR、轻量 NLU、Home Assistant 本地控制、端侧 TTS 播放和打断；云端负责高质量 ASR、复杂规划、多轮推理、技能扩展和跨服务工具调用。Omni / Gemini Live 保留为实验性可选后端，不再作为主架构依赖。
 
@@ -9,7 +9,7 @@
 3. **端云 ASR 协调**：网络差、短命令和高置信结果走端侧 ASR；网络好、长句、低置信和复杂语义走云端 ASR。
 4. **文本 LLM Agent 负责复杂任务**：LLM 不直接处理音频，专注文本理解、规划、工具调用、追问和最终文本生成。
 5. **端侧 TTS 负责确定性播报**：Agent final text 回到端侧 TTS 播报，避免 Omni 对播报内容二次改写。
-6. **Skills/MCP 负责能力扩展**：Home Assistant、MQTT、系统动作、外部 API 和未来 MCP server 统一抽象为 Tool/Skill，由 AIR 执行和审计。
+6. **Skills/MCP 负责能力扩展**：Home Assistant、MQTT、系统动作、外部 API 和未来 MCP server 统一抽象为 Tool/Skill，由 AIRE 执行和审计。
 7. **协议和实现解耦**：公共协议和意图结果放在 `common`，云端和端侧通过事件协议交互。
 
 ## 总体架构蓝图
@@ -223,7 +223,7 @@ sequenceDiagram
 端侧 ASR 文本或音频 -> Cloud Gateway -> Cognitive Engine -> Cloud Cognitive Backend -> Tool Router
 ```
 
-核心协议不直接绑定 Home Assistant 或 Wyoming。Home Assistant、Wyoming、MQTT、HTTP API、系统脚本和闲聊模型都应作为输入/输出或工具适配层接入；AIR 自己的主路径保持“异步意图路由”抽象：
+核心协议不直接绑定 Home Assistant 或 Wyoming。Home Assistant、Wyoming、MQTT、HTTP API、系统脚本和闲聊模型都应作为输入/输出或工具适配层接入；AIRE 自己的主路径保持“异步意图路由”抽象：
 
 ```text
 IntentRequest
@@ -266,7 +266,7 @@ IntentRequest(domain=system, action=run, arguments={name, arguments})
 
 ## 主链路模型策略
 
-AIR 主链路采用可解释、可调试的级联形态，不依赖单一 Omni 模型完成所有事情：
+AIRE 主链路采用可解释、可调试的级联形态，不依赖单一 Omni 模型完成所有事情：
 
 ```text
 Edge Wake / VAD
@@ -337,7 +337,7 @@ LLM Agent 配置：
 
 ```bash
 export GEMINI_API_KEY="<api-key>"
-export AIR_SYSTEM_PROMPT="你是 AIR 家庭助手。家庭控制必须优先使用工具。"
+export AIR_SYSTEM_PROMPT="你是 AIRE 家庭助手。家庭控制必须优先使用工具。"
 export AIR_CLOUD_TOOL_GATE="1"
 export AIR_LLM_AGENT_ENABLED="1"
 export AIR_PLANNER_BACKEND="gemini"
@@ -372,11 +372,11 @@ user text
 -> Edge TTS 严格播报
 ```
 
-因此 Omni 模型不承担主链路能力。Planner LLM 负责复杂规划；AIR 的 Skill/Tool 层负责权限、参数校验、执行和审计；端侧 TTS 负责把已确定的 final text 播报出来。服务端会记录 `voice.output_text`，用于对齐日志、播报文本和后续调试。
+因此 Omni 模型不承担主链路能力。Planner LLM 负责复杂规划；AIRE 的 Skill/Tool 层负责权限、参数校验、执行和审计；端侧 TTS 负责把已确定的 final text 播报出来。服务端会记录 `voice.output_text`，用于对齐日志、播报文本和后续调试。
 
 ## 云端路由与 Agent 策略
 
-AIR 云端按任务复杂度分流：
+AIRE 云端按任务复杂度分流：
 
 ```text
 RoutePolicy
@@ -1053,7 +1053,7 @@ PYTHON=/home/luo/pyvenv/base/bin/python ./run_tests.sh
 - [ ] 增加 Weather Skill，先接入 Open-Meteo，实现 `weather.get_current` 和 `weather.get_forecast`。
 - [ ] 将 Gemini Live function declarations 改为从 `SkillRegistry` 动态生成，使 Omni 直连工具和 LLM Agent 共用同一套 ToolSpec。
 - [ ] 将 LLM Tool Call 进一步归一化为 `IntentRequest`，支持更严格的权限、追问和多步任务策略。
-- [ ] 增加 MCP adapter，将 MCP server tools 暴露为 AIR ToolSpec。
+- [ ] 增加 MCP adapter，将 MCP server tools 暴露为 AIRE ToolSpec。
 - [ ] 完善真实的上下文截断（Truncation）逻辑，对齐大模型记忆与实际播放进度。
 
 ### Phase 4: 生产环境部署 (Production Readiness)
