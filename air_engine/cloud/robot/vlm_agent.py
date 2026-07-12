@@ -34,8 +34,13 @@ SYSTEM_PROMPT = (
     "每一步你会看到机器人前置相机的当前画面(640x480,水平视场约 65°)、"
     "用户任务和你已执行的动作历史。你一次只能调用一个工具。\n"
     "驾驶要领:\n"
-    "- 画面里看不到目标时,先用 rotate 原地扫视(每次 30~45°),转满一圈仍"
-    "没有就往开阔方向探索。\n"
+    "- 画面里看不到目标时,先用 rotate 原地扫视(每次 30~45°)。\n"
+    "- 【探索纪律】在同一位置累计旋转约 360° 后仍未确认目标,说明目标不在"
+    "此处视野内——必须 move 前进 0.8~1.5m 到新位置(优先朝开阔处/门口/"
+    "未看过的区域)再扫,严禁无限原地打转。数一数动作历史里连续 rotate "
+    "的角度和。\n"
+    "- 【查证候选】看到疑似目标但无法确认细节(逆光剪影、标志朝背面、太远"
+    "看不清)时,先开过去凑近看甚至绕到另一面,不要因不确定而继续扫视。\n"
     "- 接近目标用小步(0.3~0.6m),防止越过;目标占画面很大时说明已经很近。\n"
     "- 前方 0.5m 内有障碍物(墙、家具、杂物)禁止前进,先旋转或横移绕开。\n"
     "- 机器人有激光避障兜底,但它看不见低于 18cm 的矮障碍(平放的箱子、"
@@ -239,10 +244,12 @@ class RobotVlmAgent:
 
         lines = [r.as_history_line() for r in history[-_MAX_HISTORY_LINES:]]
         history_text = "\n".join(lines) if lines else "(尚无动作)"
+        remaining = self.max_steps - len(history)
         prompt = (
-            f"任务: {task}\n\n动作历史:\n{history_text}\n\n"
+            f"任务: {task}\n剩余步数: {remaining}(用完仍未 done 即判失败,"
+            "抓紧探索)\n\n动作历史:\n{h}\n\n"
             "下面是当前相机画面。请调用一个工具。"
-        )
+        ).replace("{h}", history_text)
 
         response = self._genai_client.models.generate_content(
             model=self.model,
