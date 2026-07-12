@@ -78,8 +78,13 @@ class RobotToolRouter:
                     "message": "loc_2d 需要 map_file，先用 robot.list_maps 查询"}
         values = await self.client.call_service(
             "/mode/set", "mentorpi_msgs/srv/SetMode",
-            {"mode": mode, "map_file": map_file, "database_path": database_path},
-            timeout=30.0,  # mode launches take seconds to start
+            {"mode": mode, "map_file": map_file, "database_path": database_path,
+             # slam_3d 增量续图: 旧图全载入 WM, 开局即合并 (其余模式忽略)
+             "load_all_nodes": bool(args.get("load_all_nodes", False))},
+            # Supervisor blocks through the OLD mode's shutdown before
+            # answering, and 3D modes get a 90s SIGINT grace while rtabmap
+            # flushes its DB — 30s timed out on real slam_3d/loc_3d switches.
+            timeout=120.0,
         )
         return {
             "success": bool(values.get("success")),

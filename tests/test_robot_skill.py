@@ -119,7 +119,8 @@ async def test_set_mode(router, fake_bridge):
     assert result["success"] and result["current_mode"] == "loc_3d"
     call = fake_bridge.ops("call_service")[0]
     assert call["service"] == "/mode/set"
-    assert call["args"] == {"mode": "loc_3d", "map_file": "", "database_path": ""}
+    assert call["args"] == {"mode": "loc_3d", "map_file": "", "database_path": "",
+                            "load_all_nodes": False}
 
 
 async def test_set_mode_validation(router):
