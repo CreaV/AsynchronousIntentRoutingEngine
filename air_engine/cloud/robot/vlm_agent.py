@@ -25,7 +25,8 @@ from air_engine.common.logging import get_logger
 
 logger = get_logger(__name__)
 
-DEFAULT_MODEL = os.getenv("ROBOT_VLA_MODEL", "gemini-3.1-flash")
+# 稳定多模态默认; 想试更强的空间推理用 --model gemini-3-flash-preview
+DEFAULT_MODEL = os.getenv("ROBOT_VLA_MODEL", "gemini-2.5-flash")
 DEFAULT_IMAGE_TOPIC = "/viewer/color_compressed"
 
 SYSTEM_PROMPT = (
